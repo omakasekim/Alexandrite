@@ -2,11 +2,12 @@ const std = @import("std");
 pub const compiler = @import("compiler.zig");
 pub const dfa = @import("dfa.zig");
 pub const lexer = @import("lexer.zig");
+pub const parser_diff = @import("parser_diff.zig");
 pub const wasm = @import("wasm.zig");
 
 const Dfa = dfa.Dfa;
 const CompileOptions = compiler.CompileOptions;
-const VERSION = "0.3.0";
+const VERSION = "0.4.0";
 
 pub fn main(init: std.process.Init) !void {
     var stdout_buf: [8192]u8 = undefined;
@@ -61,6 +62,11 @@ pub fn main(init: std.process.Init) !void {
         if (!ok) std.process.exit(1);
     } else if (std.mem.eql(u8, cmd, "disjoint")) {
         const ok = try cmdDisjoint(&args, stdout, stderr);
+        try stdout.flush();
+        try stderr.flush();
+        if (!ok) std.process.exit(1);
+    } else if (std.mem.eql(u8, cmd, "diff")) {
+        const ok = try cmdDiff(&args, stdout, stderr);
         try stdout.flush();
         try stderr.flush();
         if (!ok) std.process.exit(1);
@@ -712,6 +718,7 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\  alexandrite equiv [--json] [-i] [-s] <pattern1> <pattern2>
         \\  alexandrite subset [--json] [-i] [-s] <pattern1> <pattern2>
         \\  alexandrite disjoint [--json] [-i] [-s] <pattern1> <pattern2>
+        \\  alexandrite diff [--json] <policy-pattern> <binder-pattern>
         \\  alexandrite lex [--json] <source>
         \\  alexandrite bench [--json]
         \\  alexandrite --version
@@ -724,6 +731,7 @@ test {
     _ = @import("compiler.zig");
     _ = @import("dfa.zig");
     _ = @import("lexer.zig");
+    _ = @import("parser_diff.zig");
     _ = @import("wasm.zig");
 }
 
@@ -748,4 +756,71 @@ test "v0.3.0 language inclusion, disjointness, and shortest witness" {
 
     const shortest = (try ab_plus.shortestAccepted(&buf)).?;
     try std.testing.expectEqualStrings("ab", shortest);
+}
+
+fn cmdDiff(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    var json_mode = false;
+    var pos_args: [2][]const u8 = undefined;
+    var pos_count: usize = 0;
+
+    while (args.next()) |arg| {
+        if (std.mem.eql(u8, arg, "--json")) {
+            json_mode = true;
+        } else if (pos_count < 2) {
+            pos_args[pos_count] = arg;
+            pos_count += 1;
+        } else {
+            try stderr.print("Error: unexpected argument '{s}'\n", .{arg});
+            return false;
+        }
+    }
+
+    if (pos_count < 2) {
+        try stderr.writeAll("Error: usage: alexandrite diff [--json] <policy-pattern> <binder-pattern>\n");
+        return false;
+    }
+
+    const policy = Dfa.compileWithOptions(pos_args[0], .{}) catch |err| {
+        try stderr.print("Error compiling policy pattern: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    const binder = Dfa.compileWithOptions(pos_args[1], .{}) catch |err| {
+        try stderr.print("Error compiling binder pattern: {s}\n", .{@errorName(err)});
+        return false;
+    };
+
+    var res = parser_diff.findDivergence(std.heap.page_allocator, &policy, &binder, 65536) catch |err| {
+        try stderr.print("Error comparing patterns: {s}\n", .{@errorName(err)});
+        return false;
+    };
+    defer res.deinit(std.heap.page_allocator);
+
+    if (json_mode) {
+        try stdout.print("{{\"equivalent\":{},\"policy_accepted\":{},\"binder_accepted\":{},\"witness\":\"", .{
+            res.equivalent,
+            res.policy_accepted,
+            res.binder_accepted,
+        });
+        for (res.witness) |b| {
+            if (b >= 0x20 and b < 0x7f and b != '"' and b != '\\') {
+                try stdout.writeByte(b);
+            } else {
+                try stdout.print("\\u00{x:0>2}", .{b});
+            }
+        }
+        try stdout.writeAll("\"}\n");
+    } else if (res.equivalent) {
+        try stdout.writeAll("EQUIVALENT\n");
+    } else {
+        try stdout.print("DIVERGENT policy={} binder={} witness=", .{ res.policy_accepted, res.binder_accepted });
+        for (res.witness) |b| {
+            if (b >= 0x20 and b < 0x7f and b != '\\') {
+                try stdout.writeByte(b);
+            } else {
+                try stdout.print("\\x{x:0>2}", .{b});
+            }
+        }
+        try stdout.writeByte('\n');
+    }
+    return res.equivalent;
 }

@@ -64,6 +64,9 @@ Artifacts are placed in `zig-out/bin/`:
 ./zig-out/bin/alexandrite subset --json '[0-9]+' '[a-z0-9]+'
 ./zig-out/bin/alexandrite disjoint --json '[0-9]+' '[a-z]+'
 
+# Compare a policy pattern with the one used later; prints a string only one accepts
+./zig-out/bin/alexandrite diff '^admin$' '^[aA]dmin$'
+
 # Tokenize a source buffer with the built-in maximal-munch lexer
 ./zig-out/bin/alexandrite lex --json 'let x = 42;'
 ```
