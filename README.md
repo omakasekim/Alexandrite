@@ -4,7 +4,7 @@ Alexandrite is a compile-time and runtime Deterministic Finite Automaton (DFA) r
 
 ## Overview
 
-Unlike backtracking regular expression engines that suffer from exponential worst-case time complexity (Regular Expression Denial of Service / ReDoS), Alexandrite compiles regular expression patterns into minimal DFA transition tables. Runtime matching allocates no memory. `matches` is a single O(n) pass; `find` returns the leftmost-longest match in O(n × states) at worst (0.5.0). Iterating all matches (`find --all`, `scanCount`) calls `find` once per match, so it can still cost more than one pass when a scan has to read far past the end of each short match.
+Unlike backtracking regular expression engines that suffer from exponential worst-case time complexity (Regular Expression Denial of Service / ReDoS), Alexandrite compiles regular expression patterns into minimal DFA transition tables. Runtime matching allocates no memory. `matches` is a single O(n) pass; `find` returns the leftmost-longest match in O(n × states) at worst (0.5.0). Iterating all matches with `scanCount`, `findAll` or `find --all` is O(n × states) in total however many matches there are (0.6.0); `matchIterator` still calls `find` once per match, so each `next()` is bounded like `find` but the whole iteration can re-read input.
 
 When evaluated at compile time via Zig `comptime`, the entire transition matrix is embedded directly into the binary's read-only data section (`.rodata`).
 
@@ -87,9 +87,11 @@ pub fn scanAuditLog(line: []const u8) bool {
 }
 ```
 
-## Search Cost (0.5.0)
+## Search Cost (0.5.0, 0.6.0)
 
 Up to 0.4.0, `find` restarted the DFA at every offset, which is quadratic when many offsets start long runs that never match, for example `[A-Za-z0-9+/]+={1,2}` over unpadded base64. `find` still restarts per offset while that stays cheap, and switches to a single pass that tracks every live start (at most one per DFA state) once the restarts have spent about four transitions per input byte. Results are identical to 0.4.0; a property test checks both against the old search.
+
+Match iteration had the same problem one level up. Deciding that a match is the longest can mean reading far past its end (`a|a*b` over `aaaa...` reads to the end of the input to learn that each match is just one `a`), and calling `find` again from the end of each match re-reads all of that, which is quadratic in the number of matches. Since 0.6.0 `scanCount` and `findAll` (and so `find --all` and the WASM `scanCount` export) call the per-offset restart search per match only while the whole scan has spent about four transitions per input byte, then finish in one forward pass that runs the next searches alongside the current one: the search that will start where the current best match ends is kept as a deeper level and is thrown away and restarted whenever that best match changes. A thread in a deeper level that lands in the same DFA state as a thread of a shallower level is dropped, because their futures are identical and the shallower level would discard the deeper one when it accepts, so at most `num_states` threads are alive across all levels and each byte costs O(states). Spans are identical to 0.5.0; a property test checks `scanCount`, `findAll` (including short output buffers) and the one-pass scan from offset 0 and from later match ends against per-match `matchIterator` iteration over 30 patterns and random inputs up to 600 bytes.
 
 Measured on an Apple M-series laptop, ReleaseFast, `find` on 16 KB plus `scanCount` on 4 KB:
 
@@ -97,6 +99,15 @@ Measured on an Apple M-series laptop, ReleaseFast, `find` on 16 KB plus `scanCou
 | --- | --- | --- |
 | `[A-Za-z0-9+/]+={1,2}` over a 16 KB base64 blob with no padding | 61.6 ms | 0.15 ms |
 | SSN, HTTP route, log scanners on one log line | 98-153 ns | 91-155 ns (unchanged) |
+
+`scanCount`, ReleaseFast, M-series (machine under load, best of several runs):
+
+| Case | 0.5.0 | 0.6.0 |
+| --- | --- | --- |
+| `a\|a*b` over 16 KB of `a` (16,384 matches) | 59-69 ms | 0.27-0.31 ms |
+| `[a-z]+@` over 16 KB of words (no match) | 61-63 us | 59-64 us |
+| `[a-z]+` over 16 KB of words (1,821 matches) | 10.6-13.5 us | 11.1-12.6 us |
+| digits, SSN, route scanners over a 3.4 KB log | 3.8-7.2 us | 3.6-6.0 us |
 
 ## Security & Verification
 

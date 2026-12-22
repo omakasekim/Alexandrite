@@ -6,8 +6,9 @@ pub const parser_diff = @import("parser_diff.zig");
 pub const wasm = @import("wasm.zig");
 
 const Dfa = dfa.Dfa;
+const Span = dfa.Span;
 const CompileOptions = compiler.CompileOptions;
-const VERSION = "0.5.0";
+const VERSION = "0.6.0";
 
 pub fn main(init: std.process.Init) !void {
     var stdout_buf: [8192]u8 = undefined;
@@ -170,23 +171,24 @@ fn cmdFind(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool 
     };
 
     if (find_all) {
-        var it = d.matchIterator(text);
+        // One linear pass to count, one to collect (matchIterator would
+        // re-read the input after every match).
+        const total = d.scanCount(text);
+        const spans = try std.heap.page_allocator.alloc(Span, total);
+        defer std.heap.page_allocator.free(spans);
+        const written = d.findAll(text, spans);
+        std.debug.assert(written == total);
         if (json_mode) {
-            const total = d.scanCount(text);
             try stdout.print("{{\"count\":{d},\"matches\":[", .{total});
-            var first = true;
-            while (it.next()) |span| {
-                if (!first) try stdout.writeByte(',');
-                first = false;
+            for (spans, 0..) |span, i| {
+                if (i > 0) try stdout.writeByte(',');
                 try stdout.print("{{\"start\":{d},\"end\":{d},\"text\":", .{ span.start, span.end });
                 try writeJsonString(stdout, text[span.start..span.end]);
                 try stdout.writeByte('}');
             }
             try stdout.writeAll("]}\n");
         } else {
-            var count: usize = 0;
-            while (it.next()) |span| {
-                count += 1;
+            for (spans, 1..) |span, count| {
                 try stdout.print("MATCH #{d} at [{d}..{d}]: '{s}'\n", .{
                     count,
                     span.start,
@@ -194,7 +196,7 @@ fn cmdFind(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool 
                     text[span.start..span.end],
                 });
             }
-            if (count == 0) {
+            if (total == 0) {
                 try stdout.writeAll("NOT FOUND\n");
             }
         }

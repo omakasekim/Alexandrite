@@ -5,6 +5,16 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-22
+
+### Changed
+- `Dfa.scanCount` and `Dfa.findAll` (and so `find --all` and the WASM `scanCount` export) are O(n x states) in total instead of one `find` per match. Per-match iteration re-read everything a search had read past its match end, which is quadratic when every match needs a long look-ahead (`a|a*b` over a run of `a`). They now restart per offset only while the whole scan costs about four transitions per input byte, then finish in a single pass that runs the following searches as deeper levels next to the current one (one thread per DFA state across all levels, no allocation). `a|a*b` over 16 KB of `a`: 59-69 ms -> 0.27-0.31 ms (ReleaseFast, M-series); typical scanners unchanged. Spans are identical to 0.5.0.
+- `find --all` collects spans with `scanCount` + `findAll` instead of `matchIterator`. `matchIterator` itself is unchanged (each `next()` is one bounded `find`).
+- README cost section describes match iteration cost.
+
+### Added
+- Property test: `scanCount`, `findAll` (full and short buffers) and the one-pass scan from offset 0 and from later match ends against per-match iteration, 30 patterns, random inputs up to 600 bytes; linear-time regression test for `a|a*b` over 64 KB.
+
 ## [0.5.0] - 2026-12-22
 
 ### Changed

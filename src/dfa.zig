@@ -126,10 +126,29 @@ pub const Dfa = struct {
     /// span.
     pub fn findAt(self: *const Dfa, input: []const u8, from_offset: usize) ?Span {
         if (from_offset > input.len) return null;
-        if (self.anchored_start and from_offset > 0) return null;
+        var budget: usize = 4 * (input.len - from_offset) + 64;
+        return switch (self.findAtRestart(input, from_offset, &budget)) {
+            .found => |span| span,
+            .none => null,
+            .exhausted => |at| self.findAtSinglePass(input, at),
+        };
+    }
+
+    const RestartResult = union(enum) {
+        found: Span,
+        none,
+        /// The budget ran out; no match starts before this offset.
+        exhausted: usize,
+    };
+
+    /// The restart-per-offset search, charging every transition to `budget`.
+    fn findAtRestart(self: *const Dfa, input: []const u8, from_offset: usize, budget_ptr: *usize) RestartResult {
+        if (from_offset > input.len) return .none;
+        if (self.anchored_start and from_offset > 0) return .none;
 
         const max_start: usize = if (self.anchored_start) 0 else input.len;
-        var budget: usize = 4 * (input.len - from_offset) + 64;
+        var budget = budget_ptr.*;
+        defer budget_ptr.* = budget;
         var start_idx: usize = from_offset;
 
         while (true) {
@@ -143,7 +162,7 @@ pub const Dfa = struct {
             }
 
             const rest = input[start_idx..];
-            if (rest.len > budget) return self.findAtSinglePass(input, start_idx);
+            if (rest.len > budget) return .{ .exhausted = start_idx };
             for (rest, 0..) |b, offset| {
                 state = self.table[state][b];
                 if (state == DEAD_STATE) {
@@ -159,13 +178,13 @@ pub const Dfa = struct {
             } else budget -= rest.len;
 
             if (last_accept_end) |end_idx| {
-                return Span{ .start = start_idx, .end = end_idx };
+                return .{ .found = .{ .start = start_idx, .end = end_idx } };
             }
 
             if (start_idx >= max_start) break;
             start_idx += 1;
         }
-        return null;
+        return .none;
     }
 
     /// Single forward pass, O(len * num_states). Every candidate start is a
@@ -247,24 +266,226 @@ pub const Dfa = struct {
         };
     }
 
+    /// Writes the first `out_spans.len` matches that `matchIterator` would
+    /// return and returns how many were written. O(len * num_states) in
+    /// total, however many matches there are; allocates nothing.
     pub fn findAll(self: *const Dfa, input: []const u8, out_spans: []Span) usize {
-        var it = self.matchIterator(input);
+        return self.collect(input, out_spans);
+    }
+
+    /// Number of matches `matchIterator` would return. O(len * num_states)
+    /// in total; allocates nothing.
+    pub fn scanCount(self: *const Dfa, input: []const u8) usize {
+        return self.collect(input, null);
+    }
+
+    /// Match iteration for `findAll` (`out` set) and `scanCount` (`out`
+    /// null). Calls the restart search per match while the whole scan has
+    /// spent at most about four transitions per input byte, which is the
+    /// fastest path on typical text, then hands the rest of the input to
+    /// `scanLinear`.
+    fn collect(self: *const Dfa, input: []const u8, out: ?[]Span) usize {
+        const cap: usize = if (out) |o| o.len else std.math.maxInt(usize);
         var count: usize = 0;
-        while (count < out_spans.len) {
-            const span = it.next() orelse break;
-            out_spans[count] = span;
-            count += 1;
+        var cursor: usize = 0;
+        var budget: usize = 4 * input.len + 64;
+        while (count < cap) {
+            switch (self.findAtRestart(input, cursor, &budget)) {
+                .none => break,
+                .found => |span| {
+                    if (out) |o| o[count] = span;
+                    count += 1;
+                    if (span.end > span.start) {
+                        cursor = span.end;
+                    } else if (span.end < input.len) {
+                        cursor = span.end + 1;
+                    } else break;
+                },
+                .exhausted => |at| {
+                    const rest: ?[]Span = if (out) |o| o[count..] else null;
+                    // No match starts in [cursor, at), so iterating from
+                    // `at` gives the same matches.
+                    if (!self.anchored_start) return count + self.scanLinear(input, at, rest);
+                    // An anchored pattern has one candidate start, so at
+                    // most one search runs; finish it with the single pass.
+                    const span = self.findAtSinglePass(input, at) orelse break;
+                    if (rest) |r| r[0] = span;
+                    count += 1;
+                    if (span.end > span.start) {
+                        cursor = span.end;
+                    } else if (span.end < input.len) {
+                        cursor = span.end + 1;
+                    } else break;
+                },
+            }
         }
         return count;
     }
 
-    pub fn scanCount(self: *const Dfa, input: []const u8) usize {
-        var it = self.matchIterator(input);
-        var count: usize = 0;
-        while (it.next()) |_| {
-            count += 1;
+    /// All matches of `matchIterator` from `from` on, in one forward pass.
+    /// Requires an unanchored start. Counts them, or with `out` set stores
+    /// the first `out.len` of them.
+    ///
+    /// Iterating by calling `findAt` per match re-reads the input after
+    /// each match end: deciding that a match is the longest can mean
+    /// reading far ahead (`a|a*b` over `aaaa...` reads to the end of the
+    /// input for every one-byte match), which is quadratic. Here the
+    /// searches that `findAt` would run one after another run together.
+    /// Level 0 is the current search; level k + 1 is the search that will
+    /// start where level k's current best match ends, and it is discarded
+    /// and restarted whenever level k's best match changes. Every level
+    /// keeps the `findAtSinglePass` rules (threads sorted by start, one per
+    /// DFA state, later starts dropped once the level has a match). A
+    /// thread is also dropped when a lower level already has a thread in
+    /// the same DFA state: the two have the same future, so whenever the
+    /// deeper one would accept, the lower level accepts at the same offset
+    /// and discards the deeper level. So at most `num_states` threads are
+    /// alive in all levels together, and each input byte costs
+    /// O(num_states). Levels left with a match and no threads are final
+    /// and are dropped from the stack; their spans are already in `out`.
+    fn scanLinear(self: *const Dfa, input: []const u8, from: usize, out: ?[]Span) usize {
+        std.debug.assert(!self.anchored_start);
+        const Level = struct {
+            /// Output index of this level's match.
+            idx: usize,
+            /// First offset where this level may start a thread.
+            min_start: usize,
+            best_start: usize = 0,
+            best_end: ?usize = null,
+        };
+        const len = input.len;
+        const cap: usize = if (out) |o| o.len else std.math.maxInt(usize);
+        if (cap == 0 or from > len) return 0;
+        const start_row = &self.table[START_STATE];
+        const start_accepts = self.accepting[START_STATE];
+
+        // Threads, sorted by start (and therefore by level).
+        var states: [MAX_STATES]u16 = undefined;
+        var starts: [MAX_STATES]usize = undefined;
+        var owner: [MAX_STATES]usize = undefined; // output index of the thread's level
+        var live: [MAX_STATES]bool = @splat(false);
+        var nt: usize = 0;
+        // Levels that still have threads, plus the deepest level.
+        var levels: [MAX_STATES + 1]Level = undefined;
+        levels[0] = .{ .idx = 0, .min_start = from };
+        var nl: usize = 1;
+        // True when the deepest level has a match and no level may follow
+        // it because `out` is full.
+        var capped = false;
+
+        var p: usize = from;
+        while (true) {
+            const deepest = &levels[nl - 1];
+            const open = deepest.best_end == null;
+            if (nt == 0 and open and p >= deepest.min_start and !start_accepts) {
+                // Nothing alive: skip offsets whose first byte is dead.
+                while (p < len and start_row[input[p]] == DEAD_STATE) p += 1;
+            }
+
+            // Start a thread at p, check for matches ending at p, and
+            // repeat for a level opened by a match ending at p.
+            var check_from: usize = 0;
+            while (true) {
+                const d = &levels[nl - 1];
+                var start_suppressed = false;
+                if (!capped and d.best_end == null and p >= d.min_start) {
+                    if (live[START_STATE]) {
+                        start_suppressed = true;
+                    } else {
+                        live[START_STATE] = true;
+                        states[nt] = START_STATE;
+                        starts[nt] = p;
+                        owner[nt] = d.idx;
+                        nt += 1;
+                    }
+                }
+                if (self.anchored_end and p != len) break;
+
+                // The first level (from check_from) whose earliest accepting
+                // thread exists takes (start, p) as its best match.
+                var updated: ?usize = null;
+                const min_owner = levels[check_from].idx;
+                for (states[0..nt], starts[0..nt], owner[0..nt]) |q, st, own| {
+                    if (!self.accepting[q] or own < min_owner) continue;
+                    var li: usize = check_from;
+                    while (levels[li].idx < own) li += 1;
+                    levels[li].best_start = st;
+                    levels[li].best_end = p;
+                    updated = li;
+                    break;
+                }
+                if (updated == null and start_suppressed and check_from > 0 and start_accepts) {
+                    // A level opened at p whose start thread shares the
+                    // start state with a lower thread. That thread's level
+                    // already took its match ending at p, so the shared
+                    // future only covers offsets after p; the empty match
+                    // at p still belongs to the new level.
+                    levels[nl - 1].best_start = p;
+                    levels[nl - 1].best_end = p;
+                    updated = nl - 1;
+                }
+                const j = updated orelse break;
+                const lvl = levels[j];
+                if (out) |o| o[lvl.idx] = .{ .start = lvl.best_start, .end = p };
+                // Drop this level's later starts and every deeper level.
+                var keep: usize = 0;
+                while (keep < nt and owner[keep] <= lvl.idx and starts[keep] <= lvl.best_start) keep += 1;
+                for (states[keep..nt]) |q| live[q] = false;
+                nt = keep;
+                nl = j + 1;
+                const next_idx = lvl.idx + 1;
+                if (next_idx >= cap) {
+                    capped = true;
+                    break;
+                }
+                capped = false;
+                const next_min = if (lvl.best_start < p) p else p + 1;
+                levels[nl] = .{ .idx = next_idx, .min_start = next_min };
+                nl += 1;
+                if (next_min != p) break;
+                check_from = nl - 1;
+            }
+
+            if (p == len) break;
+            if (nt == 0 and capped) break;
+
+            // Advance every thread over input[p], keeping the earliest start
+            // per DFA state across all levels.
+            const b = input[p];
+            for (states[0..nt]) |q| live[q] = false;
+            var m: usize = 0;
+            for (0..nt) |i| {
+                const q = self.table[states[i]][b];
+                if (q == DEAD_STATE or live[q]) continue;
+                live[q] = true;
+                states[m] = q;
+                starts[m] = starts[i];
+                owner[m] = owner[i];
+                m += 1;
+            }
+            nt = m;
+            p += 1;
+
+            // Drop levels that are final (a match and no threads), except
+            // the deepest, which records where the next match goes.
+            if (nl == 1) continue;
+            var w: usize = 0;
+            var ti: usize = 0;
+            for (0..nl) |i| {
+                const lv = levels[i];
+                var has_threads = false;
+                while (ti < nt and owner[ti] < lv.idx) ti += 1;
+                if (ti < nt and owner[ti] == lv.idx) has_threads = true;
+                if (has_threads or i == nl - 1) {
+                    levels[w] = lv;
+                    w += 1;
+                }
+            }
+            nl = w;
         }
-        return count;
+
+        const last = levels[nl - 1];
+        return last.idx + @intFromBool(last.best_end != null);
     }
 
     pub fn compileWithOptions(pattern: []const u8, options: CompileOptions) CompileError!Dfa {
@@ -1110,10 +1331,96 @@ test "Property Test: NFA-Derived DFA Matches Reference Brute-Force Semantics Ove
     }
 }
 
+// Reference: match iteration as in 0.5.0, one `findAt` per match.
+fn iterateReference(d: *const Dfa, input: []const u8, out: []Span) usize {
+    var it = d.matchIterator(input);
+    var n: usize = 0;
+    while (it.next()) |span| {
+        if (n < out.len) out[n] = span;
+        n += 1;
+    }
+    return n;
+}
+
+fn expectSameMatches(d: *const Dfa, in: []const u8, want: []Span, got: []Span) !void {
+    const n = iterateReference(d, in, want);
+    try std.testing.expectEqual(n, d.scanCount(in));
+    try std.testing.expectEqual(n, d.findAll(in, got));
+    try std.testing.expectEqualSlices(Span, want[0..n], got[0..n]);
+    // A short output buffer gets the same prefix.
+    const short = n / 2;
+    try std.testing.expectEqual(short, d.findAll(in, got[0..short]));
+    try std.testing.expectEqualSlices(Span, want[0..short], got[0..short]);
+    // The one-pass scan on its own, from offset 0 and from a later match.
+    if (!d.anchored_start) {
+        try std.testing.expectEqual(n, d.scanLinear(in, 0, null));
+        @memset(got, .{ .start = 0, .end = 0 });
+        try std.testing.expectEqual(n, d.scanLinear(in, 0, got));
+        try std.testing.expectEqualSlices(Span, want[0..n], got[0..n]);
+        try std.testing.expectEqual(short, d.scanLinear(in, 0, got[0..short]));
+        if (n > 1) {
+            const k = n / 3;
+            const from = if (want[k].end > want[k].start) want[k].end else want[k].end + 1;
+            if (from <= in.len) {
+                try std.testing.expectEqual(n - k - 1, d.scanLinear(in, from, got));
+                try std.testing.expectEqualSlices(Span, want[k + 1 .. n], got[0 .. n - k - 1]);
+            }
+        }
+    }
+}
+
+test "Property Test: findAll and scanCount match per-match iteration" {
+    const patterns = [_][]const u8{
+        "a*b",         "a+",         "ab|a",         "(ab)*",    "a?",
+        "^a+b",        "a+$",        "^$",           "b(a|b)*a", "(a|ab)(c|bcd)",
+        "[ab]{2,4}c",  "^(ab|ba)+$", "a*",           "c",        "(?:a|b)*abb",
+        "x|y|z",       "b{3}",       "(a|b)*c(a|b)", "^a*$",     "a|aab|aaab",
+        "a|a*b",       "a|(a|b)*c",  "(ab|a)(bc)*d", "b*",       "(a|b)?",
+        "a(b|c)*d|ab", "^(ab|b)a*",  "(aa)+|a",      "a*ba*c|a", "[^d]*d",
+    };
+    var prng = std.Random.DefaultPrng.init(0xA11F);
+    const r = prng.random();
+    var buf: [48]u8 = undefined;
+    var want: [700]Span = undefined;
+    var got: [700]Span = undefined;
+    for (patterns) |pat| {
+        const d = try Dfa.compileChecked(pat);
+        for (0..500) |_| {
+            const len = r.uintLessThan(usize, buf.len + 1);
+            const alphabet: []const u8 = if (r.boolean()) "abcd" else "aab";
+            for (buf[0..len]) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+            try expectSameMatches(&d, buf[0..len], &want, &got);
+        }
+        var long: [600]u8 = undefined;
+        for (0..40) |_| {
+            const len = r.uintLessThan(usize, long.len + 1);
+            const alphabet: []const u8 = switch (r.uintLessThan(u8, 3)) {
+                0 => "aaaaaab",
+                1 => "abcd",
+                else => "aaaaaaaaaaaaaaac",
+            };
+            for (long[0..len]) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+            try expectSameMatches(&d, long[0..len], &want, &got);
+        }
+    }
+}
+
+test "match iteration stays linear when every match needs a long look-ahead" {
+    // Each one-byte match of `a|a*b` is only known to be the longest after
+    // reading to the end of the run, which made per-match iteration O(n^2).
+    const d = comptime Dfa.compile("a|a*b");
+    var big: [1 << 16]u8 = @splat('a');
+    try std.testing.expectEqual(@as(usize, big.len), d.scanCount(&big));
+    var spans: [8]Span = undefined;
+    try std.testing.expectEqual(@as(usize, 8), d.findAll(&big, &spans));
+    for (spans, 0..) |span, i| try std.testing.expectEqual(Span{ .start = i, .end = i + 1 }, span);
+    big[big.len - 1] = 'b';
+    try std.testing.expectEqual(@as(usize, 1), d.scanCount(&big));
+}
+
 // Reference: the 0.4.0 search, which restarted the DFA at every offset
 // (O(len^2) worst case). Kept to check the single-pass search against it.
 fn findAtQuadraticReference(self: *const Dfa, input: []const u8, from_offset: usize) ?Span {
-
     if (from_offset > input.len) return null;
     if (self.anchored_start and from_offset > 0) return null;
 
@@ -1151,13 +1458,12 @@ fn findAtQuadraticReference(self: *const Dfa, input: []const u8, from_offset: us
     return null;
 }
 
-
 test "Property Test: single-pass findAt agrees with the restart-per-offset search" {
     const patterns = [_][]const u8{
-        "a*b",        "a+",           "ab|a",        "(ab)*",      "a?",
-        "^a+b",       "a+$",          "^$",          "b(a|b)*a",   "(a|ab)(c|bcd)",
-        "[ab]{2,4}c", "^(ab|ba)+$",   "a*",          "c",          "(?:a|b)*abb",
-        "x|y|z",      "b{3}",         "(a|b)*c(a|b)", "^a*$",      "a|aab|aaab",
+        "a*b",        "a+",         "ab|a",         "(ab)*",    "a?",
+        "^a+b",       "a+$",        "^$",           "b(a|b)*a", "(a|ab)(c|bcd)",
+        "[ab]{2,4}c", "^(ab|ba)+$", "a*",           "c",        "(?:a|b)*abb",
+        "x|y|z",      "b{3}",       "(a|b)*c(a|b)", "^a*$",     "a|aab|aaab",
     };
     var prng = std.Random.DefaultPrng.init(0xA1E7);
     const r = prng.random();
