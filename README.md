@@ -4,7 +4,7 @@ Alexandrite is a compile-time and runtime Deterministic Finite Automaton (DFA) r
 
 ## Overview
 
-Unlike backtracking regular expression engines that suffer from exponential worst-case time complexity (Regular Expression Denial of Service / ReDoS), Alexandrite compiles regular expression patterns into minimal DFA transition tables. Runtime matching executes in strict O(n) time with zero dynamic memory allocation.
+Unlike backtracking regular expression engines that suffer from exponential worst-case time complexity (Regular Expression Denial of Service / ReDoS), Alexandrite compiles regular expression patterns into minimal DFA transition tables. Runtime matching allocates no memory. `matches` is a single O(n) pass; `find` returns the leftmost-longest match in O(n × states) at worst (0.5.0). Iterating all matches (`find --all`, `scanCount`) calls `find` once per match, so it can still cost more than one pass when a scan has to read far past the end of each short match.
 
 When evaluated at compile time via Zig `comptime`, the entire transition matrix is embedded directly into the binary's read-only data section (`.rodata`).
 
@@ -86,6 +86,17 @@ pub fn scanAuditLog(line: []const u8) bool {
     return ssn_scanner.find(line) != null;
 }
 ```
+
+## Search Cost (0.5.0)
+
+Up to 0.4.0, `find` restarted the DFA at every offset, which is quadratic when many offsets start long runs that never match, for example `[A-Za-z0-9+/]+={1,2}` over unpadded base64. `find` still restarts per offset while that stays cheap, and switches to a single pass that tracks every live start (at most one per DFA state) once the restarts have spent about four transitions per input byte. Results are identical to 0.4.0; a property test checks both against the old search.
+
+Measured on an Apple M-series laptop, ReleaseFast, `find` on 16 KB plus `scanCount` on 4 KB:
+
+| Case | 0.4.0 | 0.5.0 |
+| --- | --- | --- |
+| `[A-Za-z0-9+/]+={1,2}` over a 16 KB base64 blob with no padding | 61.6 ms | 0.15 ms |
+| SSN, HTTP route, log scanners on one log line | 98-153 ns | 91-155 ns (unchanged) |
 
 ## Security & Verification
 

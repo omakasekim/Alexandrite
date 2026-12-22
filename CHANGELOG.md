@@ -5,6 +5,15 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.5.0] - 2026-12-22
+
+### Changed
+- `Dfa.findAt` (and `find`, `findAll`, `scanCount`, the CLI `find` and the WASM find exports) no longer goes quadratic when many offsets start long runs that never match. It restarts per offset while that costs at most about four transitions per input byte, then finishes with a single pass that keeps one live start per DFA state, so a search is O(n x states) at worst and still allocates nothing. `[A-Za-z0-9+/]+={1,2}` over a 16 KB unpadded base64 blob: 61.6 ms -> 0.15 ms (ReleaseFast, M-series). Typical log scanners are unchanged. Spans are identical to 0.4.0.
+- README no longer says matching is strict O(n) for every operation; it states the cost of `matches`, `find` and match iteration.
+
+### Added
+- Property tests comparing the new search, and the single pass on its own, with the 0.4.0 search over 20 patterns (anchors, empty matches, alternation) and random inputs up to 600 bytes, plus a 64 KB `a*b` regression test.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

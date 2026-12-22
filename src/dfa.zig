@@ -114,11 +114,22 @@ pub const Dfa = struct {
         return self.findAt(input, 0);
     }
 
+    /// Leftmost-longest match starting at or after `from_offset`, in
+    /// O(len * num_states) time at worst.
+    ///
+    /// Restarting the DFA at each offset is the fastest search on typical
+    /// text, where most offsets die within a byte or two, but it is
+    /// quadratic when many offsets start long runs that never match (for
+    /// example `[a-z]+@` over a long word). Once the restarts have spent a
+    /// few transitions per input byte, the rest of the search switches to a
+    /// single pass that tracks all live starts at once. Both give the same
+    /// span.
     pub fn findAt(self: *const Dfa, input: []const u8, from_offset: usize) ?Span {
         if (from_offset > input.len) return null;
         if (self.anchored_start and from_offset > 0) return null;
 
         const max_start: usize = if (self.anchored_start) 0 else input.len;
+        var budget: usize = 4 * (input.len - from_offset) + 64;
         var start_idx: usize = from_offset;
 
         while (true) {
@@ -131,16 +142,21 @@ pub const Dfa = struct {
                 }
             }
 
-            for (input[start_idx..], 0..) |b, offset| {
+            const rest = input[start_idx..];
+            if (rest.len > budget) return self.findAtSinglePass(input, start_idx);
+            for (rest, 0..) |b, offset| {
                 state = self.table[state][b];
-                if (state == DEAD_STATE) break;
+                if (state == DEAD_STATE) {
+                    budget -= offset + 1;
+                    break;
+                }
                 if (self.accepting[state]) {
                     const end_pos = start_idx + offset + 1;
                     if (!self.anchored_end or end_pos == input.len) {
                         last_accept_end = end_pos;
                     }
                 }
-            }
+            } else budget -= rest.len;
 
             if (last_accept_end) |end_idx| {
                 return Span{ .start = start_idx, .end = end_idx };
@@ -149,6 +165,78 @@ pub const Dfa = struct {
             if (start_idx >= max_start) break;
             start_idx += 1;
         }
+        return null;
+    }
+
+    /// Single forward pass, O(len * num_states). Every candidate start is a
+    /// thread holding its DFA state; two threads in the same state have the
+    /// same future, so only the one with the earlier start is kept and at
+    /// most `num_states` threads are alive. Once a match is known, threads
+    /// that started later are dropped.
+    fn findAtSinglePass(self: *const Dfa, input: []const u8, from_offset: usize) ?Span {
+        const max_start: usize = if (self.anchored_start) 0 else input.len;
+        const start_row = &self.table[START_STATE];
+        const start_accepts = self.accepting[START_STATE];
+        // Threads sorted by start, one per state.
+        var states: [MAX_STATES]u16 = undefined;
+        var starts: [MAX_STATES]usize = undefined;
+        var live: [MAX_STATES]bool = @splat(false);
+        var n: usize = 0;
+        var best_start: usize = 0;
+        var best_end: ?usize = null;
+        var p: usize = from_offset;
+
+        while (true) {
+            if (best_end == null and p <= max_start) {
+                if (n == 0 and !start_accepts) {
+                    // Nothing alive: skip starts whose first byte is dead.
+                    while (p < max_start and start_row[input[p]] == DEAD_STATE) p += 1;
+                }
+                if (!live[START_STATE]) {
+                    live[START_STATE] = true;
+                    states[n] = START_STATE;
+                    starts[n] = p;
+                    n += 1;
+                }
+            }
+
+            if (!self.anchored_end or p == input.len) {
+                for (states[0..n], starts[0..n]) |q, s| {
+                    if (!self.accepting[q]) continue;
+                    // The first accepting thread has the smallest start.
+                    if (best_end == null or s <= best_start) {
+                        best_start = s;
+                        best_end = p;
+                    }
+                    break;
+                }
+            }
+            if (best_end != null) {
+                while (n > 0 and starts[n - 1] > best_start) {
+                    n -= 1;
+                    live[states[n]] = false;
+                }
+            }
+
+            if (p == input.len) break;
+            if (n == 0 and (best_end != null or p >= max_start)) break;
+
+            const row_byte = input[p];
+            for (states[0..n]) |q| live[q] = false;
+            var m: usize = 0;
+            for (0..n) |i| {
+                const q = self.table[states[i]][row_byte];
+                if (q == DEAD_STATE or live[q]) continue;
+                live[q] = true;
+                states[m] = q;
+                starts[m] = starts[i];
+                m += 1;
+            }
+            n = m;
+            p += 1;
+        }
+
+        if (best_end) |end_idx| return Span{ .start = best_start, .end = end_idx };
         return null;
     }
 
@@ -1020,4 +1108,100 @@ test "Property Test: NFA-Derived DFA Matches Reference Brute-Force Semantics Ove
             try std.testing.expectEqual(expected, dfa.matches(s));
         }
     }
+}
+
+// Reference: the 0.4.0 search, which restarted the DFA at every offset
+// (O(len^2) worst case). Kept to check the single-pass search against it.
+fn findAtQuadraticReference(self: *const Dfa, input: []const u8, from_offset: usize) ?Span {
+
+    if (from_offset > input.len) return null;
+    if (self.anchored_start and from_offset > 0) return null;
+
+    const max_start: usize = if (self.anchored_start) 0 else input.len;
+    var start_idx: usize = from_offset;
+
+    while (true) {
+        var state: u16 = START_STATE;
+        var last_accept_end: ?usize = null;
+
+        if (self.accepting[state]) {
+            if (!self.anchored_end or start_idx == input.len) {
+                last_accept_end = start_idx;
+            }
+        }
+
+        for (input[start_idx..], 0..) |b, offset| {
+            state = self.table[state][b];
+            if (state == DEAD_STATE) break;
+            if (self.accepting[state]) {
+                const end_pos = start_idx + offset + 1;
+                if (!self.anchored_end or end_pos == input.len) {
+                    last_accept_end = end_pos;
+                }
+            }
+        }
+
+        if (last_accept_end) |end_idx| {
+            return Span{ .start = start_idx, .end = end_idx };
+        }
+
+        if (start_idx >= max_start) break;
+        start_idx += 1;
+    }
+    return null;
+}
+
+
+test "Property Test: single-pass findAt agrees with the restart-per-offset search" {
+    const patterns = [_][]const u8{
+        "a*b",        "a+",           "ab|a",        "(ab)*",      "a?",
+        "^a+b",       "a+$",          "^$",          "b(a|b)*a",   "(a|ab)(c|bcd)",
+        "[ab]{2,4}c", "^(ab|ba)+$",   "a*",          "c",          "(?:a|b)*abb",
+        "x|y|z",      "b{3}",         "(a|b)*c(a|b)", "^a*$",      "a|aab|aaab",
+    };
+    var prng = std.Random.DefaultPrng.init(0xA1E7);
+    const r = prng.random();
+    var buf: [40]u8 = undefined;
+    for (patterns) |pat| {
+        const d = try Dfa.compileChecked(pat);
+        for (0..400) |_| {
+            const len = r.uintLessThan(usize, buf.len + 1);
+            for (buf[0..len]) |*c| c.* = "abcd"[r.uintLessThan(usize, 4)];
+            const in = buf[0..len];
+            for (0..len + 2) |from| {
+                const want = findAtQuadraticReference(&d, in, from);
+                try std.testing.expectEqual(want, d.findAt(in, from));
+                if (from <= len and !(d.anchored_start and from > 0)) {
+                    try std.testing.expectEqual(want, d.findAtSinglePass(in, from));
+                }
+            }
+        }
+        // Long inputs, where findAt switches to the single pass part way.
+        var long: [600]u8 = undefined;
+        for (0..60) |_| {
+            const len = r.uintLessThan(usize, long.len + 1);
+            const alphabet: []const u8 = if (r.boolean()) "aaab" else "abcd";
+            for (long[0..len]) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+            const in = long[0..len];
+            const from = r.uintLessThan(usize, len + 1);
+            try std.testing.expectEqual(findAtQuadraticReference(&d, in, from), d.findAt(in, from));
+            try std.testing.expectEqual(findAtQuadraticReference(&d, in, 0), d.findAt(in, 0));
+            var it_ref: usize = 0;
+            var it = d.matchIterator(in);
+            while (it.next()) |_| it_ref += 1;
+            try std.testing.expectEqual(it_ref, d.scanCount(in));
+        }
+    }
+}
+
+test "findAt stays linear on input where every offset starts a long dead-end run" {
+    const d = comptime Dfa.compile("a*b");
+    var big: [1 << 16]u8 = @splat('a');
+    try std.testing.expectEqual(@as(?Span, null), d.find(&big));
+    big[big.len - 1] = 'b';
+    try std.testing.expectEqual(@as(?Span, Span{ .start = 0, .end = big.len }), d.find(&big));
+    // Iterating matches over a long run with no terminator stays fast too.
+    const words = comptime Dfa.compile("[a-z]+@");
+    @memset(&big, 'q');
+    try std.testing.expectEqual(@as(usize, 0), words.scanCount(&big));
 }
