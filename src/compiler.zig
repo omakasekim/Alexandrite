@@ -25,6 +25,8 @@ pub const CompileError = error{
     NestingTooDeep,
     UnsupportedAnchor,
     InvalidInlineFlag,
+    /// Syntax other engines give a meaning this one does not have.
+    UnsupportedSyntax,
     NfaStateLimitExceeded,
     DfaStateLimitExceeded,
 };
@@ -33,6 +35,17 @@ pub const CompileOptions = struct {
     case_insensitive: bool = false,
     dot_matches_newline: bool = false,
     minimize: bool = true,
+    /// Compile "contains a match" instead of the pattern itself: the DFA then
+    /// accepts exactly the inputs in which `find` would find a match, with `^`
+    /// and `$` honoured. For comparing patterns that are used for searching.
+    search: bool = false,
+};
+
+/// Where a pattern was rejected.
+pub const Diagnostic = struct {
+    /// Byte offset at which parsing stopped; null when the pattern parsed but
+    /// its automaton is too large.
+    offset: ?usize = null,
 };
 
 pub const ByteSet = struct {
@@ -631,6 +644,20 @@ const Parser = struct {
             return .{ .frag = try self.nfa.makeBytes(bs), .quantifiable = true };
         }
 
+        const char_len = utf8CharLen(self.pattern[self.pos..]);
+        if (char_len > 1) {
+            // One UTF-8 character is one atom, so a quantifier repeats all its bytes.
+            var frag: ?Frag = null;
+            for (self.pattern[self.pos..][0..char_len]) |b| {
+                var one = ByteSet{};
+                one.set(b);
+                const next = try self.nfa.makeBytes(one);
+                frag = if (frag) |f| self.nfa.makeConcat(f, next) else next;
+            }
+            self.pos += char_len;
+            return .{ .frag = frag.?, .quantifiable = true };
+        }
+
         self.pos += 1;
         var bs = ByteSet{};
         bs.set(c);
@@ -671,8 +698,15 @@ const Parser = struct {
             't' => .{ .single = '\t' },
             'f' => .{ .single = 0x0c },
             'v' => .{ .single = 0x0b },
-            '0' => .{ .single = 0x00 },
+            '0' => if (self.pos < self.pattern.len and std.ascii.isDigit(self.pattern[self.pos]))
+                error.UnsupportedSyntax // octal escape
+            else
+                .{ .single = 0x00 },
             'x' => .{ .single = try self.parseHexByte() },
+            // \b, \A, \1, \p{..} and the like mean something in other engines;
+            // reading them as a plain letter or digit would silently match
+            // something else.
+            'a'...'c', 'e', 'g'...'m', 'o'...'q', 'u', 'y', 'z', 'A'...'C', 'E'...'R', 'T'...'V', 'X'...'Z', '1'...'9' => error.UnsupportedSyntax,
             else => .{ .single = ch },
         };
     }
@@ -753,10 +787,28 @@ const Parser = struct {
         if (c == '\\') {
             return try self.parseEscape();
         }
+        // A class is a set of single bytes; a longer character would add its bytes one by one.
+        if (utf8CharLen(self.pattern[self.pos..]) > 1) return error.UnsupportedSyntax;
+        // POSIX classes such as [[:alpha:]] are not supported.
+        if (c == '[' and self.pos + 1 < self.pattern.len) {
+            const kind = self.pattern[self.pos + 1];
+            if (kind == ':' or kind == '.' or kind == '=') {
+                const close = [_]u8{ kind, ']' };
+                if (std.mem.indexOf(u8, self.pattern[self.pos + 2 ..], &close) != null) return error.UnsupportedSyntax;
+            }
+        }
         self.pos += 1;
         return .{ .single = c };
     }
 };
+
+/// Length of the valid UTF-8 character at the start of `bytes`, or 1.
+fn utf8CharLen(bytes: []const u8) usize {
+    if (bytes[0] < 0x80) return 1;
+    const len = std.unicode.utf8ByteSequenceLength(bytes[0]) catch return 1;
+    if (len > bytes.len or !std.unicode.utf8ValidateSlice(bytes[0..len])) return 1;
+    return len;
+}
 
 pub fn parsePatternIntoNfa(
     nfa: *Nfa,
@@ -764,12 +816,25 @@ pub fn parsePatternIntoNfa(
     options: CompileOptions,
     allow_anchors: bool,
 ) CompileError!ParsedPattern {
+    return parsePatternDiagnosed(nfa, pattern, options, allow_anchors, null);
+}
+
+pub fn parsePatternDiagnosed(
+    nfa: *Nfa,
+    pattern: []const u8,
+    options: CompileOptions,
+    allow_anchors: bool,
+    diagnostic: ?*Diagnostic,
+) CompileError!ParsedPattern {
     var parser = Parser{
         .nfa = nfa,
         .pattern = pattern,
         .case_insensitive = options.case_insensitive,
         .dot_matches_newline = options.dot_matches_newline,
         .allow_anchors = allow_anchors,
+    };
+    errdefer if (diagnostic) |d| {
+        d.offset = parser.pos;
     };
     return try parser.parseTopLevel();
 }

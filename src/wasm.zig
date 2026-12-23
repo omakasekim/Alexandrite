@@ -21,6 +21,7 @@ pub const ErrorCode = enum(u32) {
     invalid_inline_flag = 13,
     nfa_state_limit_exceeded = 14,
     dfa_state_limit_exceeded = 15,
+    unsupported_syntax = 16,
 };
 
 var global_dfa: Dfa = undefined;
@@ -45,6 +46,7 @@ fn mapError(err: CompileError) ErrorCode {
         error.InvalidInlineFlag => .invalid_inline_flag,
         error.NfaStateLimitExceeded => .nfa_state_limit_exceeded,
         error.DfaStateLimitExceeded => .dfa_state_limit_exceeded,
+        error.UnsupportedSyntax => .unsupported_syntax,
     };
 }
 

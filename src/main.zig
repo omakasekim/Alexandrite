@@ -36,90 +36,137 @@ pub fn main(init: std.process.Init) !void {
         try stdout.print("alexandrite {s}\n", .{VERSION});
         try stdout.flush();
         return;
-    } else if (std.mem.eql(u8, cmd, "match")) {
-        const ok = try cmdMatch(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "find")) {
-        const ok = try cmdFind(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "dump")) {
-        const ok = try cmdDump(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "equiv")) {
-        const ok = try cmdEquiv(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "subset")) {
-        const ok = try cmdSubset(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "disjoint")) {
-        const ok = try cmdDisjoint(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "diff")) {
-        const ok = try cmdDiff(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "lex")) {
-        const ok = try cmdLex(&args, stdout, stderr);
-        try stdout.flush();
-        try stderr.flush();
-        if (!ok) std.process.exit(1);
-    } else if (std.mem.eql(u8, cmd, "bench")) {
-        try cmdBench(&args, init.io, stdout);
-        try stdout.flush();
-    } else {
+    }
+
+    const Command = enum { match, find, dump, equiv, subset, disjoint, diff, lex, bench };
+    const command = std.meta.stringToEnum(Command, cmd) orelse {
         try stderr.print("Error: unknown subcommand '{s}'\n\n", .{cmd});
         try printUsage(stderr);
         try stderr.flush();
         std.process.exit(2);
-    }
+    };
+    const gpa = std.heap.page_allocator;
+    const verdict: anyerror!bool = switch (command) {
+        .match => cmdMatch(gpa, init.io, &args, stdout, stderr),
+        .find => cmdFind(gpa, init.io, &args, stdout, stderr),
+        .dump => cmdDump(&args, stdout, stderr),
+        .equiv => cmdCompare(.equiv, &args, stdout, stderr),
+        .subset => cmdCompare(.subset, &args, stdout, stderr),
+        .disjoint => cmdCompare(.disjoint, &args, stdout, stderr),
+        .diff => cmdDiff(gpa, &args, stdout, stderr),
+        .lex => cmdLex(gpa, init.io, &args, stdout, stderr),
+        .bench => cmdBench(&args, init.io, stdout, stderr),
+    };
+    // 0: yes, 1: no (no match, not equivalent, ...), 2: the question was not answered.
+    const code: u8 = if (verdict) |yes| @intFromBool(!yes) else |err| blk: {
+        if (err != error.Reported) try stderr.print("Error: {t}\n", .{err});
+        break :blk 2;
+    };
+    stdout.flush() catch |err| {
+        try stderr.print("Error: cannot write output: {t}\n", .{stdout_writer.err orelse err});
+        try stderr.flush();
+        std.process.exit(2);
+    };
+    try stderr.flush();
+    if (code != 0) std.process.exit(code);
 }
 
-fn cmdMatch(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
-    var json_mode = false;
-    var opts = CompileOptions{};
-    var pos_args: [2][]const u8 = undefined;
-    var pos_count: usize = 0;
+const Flag = enum { json, all, dot, no_minimize, ignore_case, dotall, search, file };
 
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--ignore-case")) {
-            opts.case_insensitive = true;
-        } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--dotall")) {
-            opts.dot_matches_newline = true;
-        } else if (pos_count < 2) {
-            pos_args[pos_count] = arg;
-            pos_count += 1;
-        }
-    }
+const Arguments = struct {
+    json: bool = false,
+    all: bool = false,
+    dot: bool = false,
+    file: ?[]const u8 = null,
+    options: CompileOptions = .{},
+    positional: [2][]const u8 = undefined,
+    count: usize = 0,
+};
 
-    if (pos_count < 2) {
-        try stderr.writeAll("Error: usage: alexandrite match [--json] [-i] [-s] <pattern> <text>\n");
-        return false;
-    }
-
-    const pattern = pos_args[0];
-    const text = pos_args[1];
-    const d = Dfa.compileWithOptions(pattern, opts) catch |err| {
-        try stderr.print("Compile error for pattern '{s}': {s}\n", .{ pattern, @errorName(err) });
-        return false;
+/// Reads the options in `allowed` and at most `max` other arguments. Anything
+/// that is not a known option is a positional argument, since patterns may
+/// start with '-'; after `--` everything is. Fails with `error.Reported` once
+/// the message is on stderr.
+fn parseArguments(args: anytype, stderr: *std.Io.Writer, comptime usage: []const u8, allowed: []const Flag, max: usize) !Arguments {
+    const names = [_]struct { []const u8, Flag }{
+        .{ "--json", .json },     .{ "--all", .all },                 .{ "--dot", .dot }, .{ "--no-minimize", .no_minimize },
+        .{ "-i", .ignore_case },  .{ "--ignore-case", .ignore_case }, .{ "-s", .dotall }, .{ "--dotall", .dotall },
+        .{ "--search", .search }, .{ "--file", .file },
     };
+    var out = Arguments{};
+    var only_positional = false;
+    next_arg: while (args.next()) |arg| {
+        if (!only_positional) {
+            if (std.mem.eql(u8, arg, "--")) {
+                only_positional = true;
+                continue;
+            }
+            for (names) |entry| {
+                if (!std.mem.eql(u8, arg, entry[0]) or std.mem.indexOfScalar(Flag, allowed, entry[1]) == null) continue;
+                switch (entry[1]) {
+                    .json => out.json = true,
+                    .all => out.all = true,
+                    .dot => out.dot = true,
+                    .no_minimize => out.options.minimize = false,
+                    .ignore_case => out.options.case_insensitive = true,
+                    .dotall => out.options.dot_matches_newline = true,
+                    .search => out.options.search = true,
+                    .file => out.file = args.next() orelse {
+                        try stderr.writeAll("Error: --file needs a path ('-' for standard input)\n");
+                        return error.Reported;
+                    },
+                }
+                continue :next_arg;
+            }
+        }
+        if (out.count == max) {
+            try stderr.print("Error: unexpected argument '{s}'\nusage: alexandrite " ++ usage ++ "\n", .{arg});
+            return error.Reported;
+        }
+        out.positional[out.count] = arg;
+        out.count += 1;
+    }
+    const want = if (out.file != null) max - 1 else max;
+    if (out.count != want) {
+        try stderr.writeAll("Error: usage: alexandrite " ++ usage ++ "\n");
+        return error.Reported;
+    }
+    return out;
+}
+
+fn compilePattern(stderr: *std.Io.Writer, label: []const u8, pattern: []const u8, options: CompileOptions) !Dfa {
+    var diagnostic: compiler.Diagnostic = .{};
+    return Dfa.compileDiagnosed(pattern, options, &diagnostic) catch |err| {
+        try stderr.print("Compile error for {s} '{s}'", .{ label, pattern });
+        if (diagnostic.offset) |at| try stderr.print(" at byte {d}", .{at});
+        try stderr.print(": {t}\n", .{err});
+        return error.Reported;
+    };
+}
+
+/// The text to work on: the last positional argument, or the file of `--file`.
+fn readText(gpa: std.mem.Allocator, io: std.Io, a: *const Arguments, index: usize, stderr: *std.Io.Writer) ![]const u8 {
+    const path = a.file orelse return a.positional[index];
+    const limit: std.Io.Limit = .limited(1 << 30);
+    const result = if (std.mem.eql(u8, path, "-")) stdin: {
+        var buf: [4096]u8 = undefined;
+        var reader = std.Io.File.stdin().readerStreaming(io, &buf);
+        break :stdin reader.interface.allocRemaining(gpa, limit);
+    } else std.Io.Dir.cwd().readFileAlloc(io, path, gpa, limit);
+    return result catch |err| {
+        try stderr.print("Error: cannot read '{s}': {t}\n", .{ path, err });
+        return error.Reported;
+    };
+}
+
+fn cmdMatch(gpa: std.mem.Allocator, io: std.Io, args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    const a = try parseArguments(args, stderr, "match [--json] [-i] [-s] <pattern> (<text> | --file <path>)", &.{ .json, .ignore_case, .dotall, .file }, 2);
+    const pattern = a.positional[0];
+    const d = try compilePattern(stderr, "pattern", pattern, a.options);
+    const text = try readText(gpa, io, &a, 1, stderr);
 
     const matched = d.matches(text);
-    if (json_mode) {
+    if (a.json) {
         try stdout.writeAll("{\"matched\":");
         try stdout.print("{},\"states\":{d},\"equiv_classes\":{d},\"pattern\":", .{
             matched,
@@ -133,49 +180,21 @@ fn cmdMatch(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool
     } else {
         try stdout.print("NO MATCH: text does not match pattern '{s}' (states: {d})\n", .{ pattern, d.num_states });
     }
-    return true;
+    return matched;
 }
 
-fn cmdFind(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
-    var json_mode = false;
-    var find_all = false;
-    var opts = CompileOptions{};
-    var pos_args: [2][]const u8 = undefined;
-    var pos_count: usize = 0;
+fn cmdFind(gpa: std.mem.Allocator, io: std.Io, args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    const a = try parseArguments(args, stderr, "find [--all] [--json] [-i] [-s] <pattern> (<text> | --file <path>)", &.{ .json, .all, .ignore_case, .dotall, .file }, 2);
+    const json_mode = a.json;
+    const d = try compilePattern(stderr, "pattern", a.positional[0], a.options);
+    const text = try readText(gpa, io, &a, 1, stderr);
 
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, arg, "--all")) {
-            find_all = true;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--ignore-case")) {
-            opts.case_insensitive = true;
-        } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--dotall")) {
-            opts.dot_matches_newline = true;
-        } else if (pos_count < 2) {
-            pos_args[pos_count] = arg;
-            pos_count += 1;
-        }
-    }
-
-    if (pos_count < 2) {
-        try stderr.writeAll("Error: usage: alexandrite find [--all] [--json] [-i] [-s] <pattern> <text>\n");
-        return false;
-    }
-
-    const pattern = pos_args[0];
-    const text = pos_args[1];
-    const d = Dfa.compileWithOptions(pattern, opts) catch |err| {
-        try stderr.print("Compile error for pattern '{s}': {s}\n", .{ pattern, @errorName(err) });
-        return false;
-    };
-
-    if (find_all) {
+    if (a.all) {
         // One linear pass to count, one to collect (matchIterator would
         // re-read the input after every match).
         const total = d.scanCount(text);
-        const spans = try std.heap.page_allocator.alloc(Span, total);
-        defer std.heap.page_allocator.free(spans);
+        const spans = try gpa.alloc(Span, total);
+        defer gpa.free(spans);
         const written = d.findAll(text, spans);
         std.debug.assert(written == total);
         if (json_mode) {
@@ -200,6 +219,7 @@ fn cmdFind(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool 
                 try stdout.writeAll("NOT FOUND\n");
             }
         }
+        return total > 0;
     } else {
         const span_opt = d.find(text);
         if (json_mode) {
@@ -215,41 +235,21 @@ fn cmdFind(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool 
         } else {
             try stdout.writeAll("NOT FOUND\n");
         }
+        return span_opt != null;
     }
-    return true;
 }
 
 fn cmdDump(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
     const Mode = enum { text, dot, json };
-    var mode: Mode = .text;
-    var opts = CompileOptions{};
-    var pattern_opt: ?[]const u8 = null;
-
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--dot")) {
-            mode = .dot;
-        } else if (std.mem.eql(u8, arg, "--json")) {
-            mode = .json;
-        } else if (std.mem.eql(u8, arg, "--no-minimize")) {
-            opts.minimize = false;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--ignore-case")) {
-            opts.case_insensitive = true;
-        } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--dotall")) {
-            opts.dot_matches_newline = true;
-        } else if (pattern_opt == null) {
-            pattern_opt = arg;
-        }
+    const a = try parseArguments(args, stderr, "dump [--dot|--json] [--no-minimize] [--search] [-i] [-s] <pattern>", &.{ .json, .dot, .no_minimize, .search, .ignore_case, .dotall }, 1);
+    if (a.json and a.dot) {
+        try stderr.writeAll("Error: --dot and --json exclude each other\n");
+        return error.Reported;
     }
-
-    const pattern = pattern_opt orelse {
-        try stderr.writeAll("Error: usage: alexandrite dump [--dot|--json] [--no-minimize] [-i] [-s] <pattern>\n");
-        return false;
-    };
-
-    const d = Dfa.compileWithOptions(pattern, opts) catch |err| {
-        try stderr.print("Compile error for pattern '{s}': {s}\n", .{ pattern, @errorName(err) });
-        return false;
-    };
+    const mode: Mode = if (a.dot) .dot else if (a.json) .json else .text;
+    const pattern = a.positional[0];
+    const opts = a.options;
+    const d = try compilePattern(stderr, "pattern", pattern, opts);
 
     switch (mode) {
         .dot => try d.toDot(stdout),
@@ -303,223 +303,72 @@ fn cmdDump(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool 
     return true;
 }
 
-fn cmdEquiv(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
-    var json_mode = false;
-    var opts = CompileOptions{};
-    var pos_args: [2][]const u8 = undefined;
-    var pos_count: usize = 0;
+const Comparison = enum { equiv, subset, disjoint };
 
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--ignore-case")) {
-            opts.case_insensitive = true;
-        } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--dotall")) {
-            opts.dot_matches_newline = true;
-        } else if (pos_count < 2) {
-            pos_args[pos_count] = arg;
-            pos_count += 1;
-        }
-    }
-
-    if (pos_count < 2) {
-        try stderr.writeAll("Error: usage: alexandrite equiv [--json] [-i] [-s] <pattern1> <pattern2>\n");
-        return false;
-    }
-
-    const p1 = pos_args[0];
-    const p2 = pos_args[1];
-
-    const d1 = Dfa.compileWithOptions(p1, opts) catch |err| {
-        try stderr.print("Compile error for pattern 1 '{s}': {s}\n", .{ p1, @errorName(err) });
-        return false;
-    };
-    const d2 = Dfa.compileWithOptions(p2, opts) catch |err| {
-        try stderr.print("Compile error for pattern 2 '{s}': {s}\n", .{ p2, @errorName(err) });
-        return false;
-    };
-
-    var witness_buf: [512]u8 = undefined;
-    const witness_opt = d1.findCounterexample(&d2, &witness_buf) catch null;
-    const equivalent = d1.isEquivalentTo(&d2);
-
-    if (json_mode) {
-        try stdout.print("{{\"equivalent\":{},\"states_a\":{d},\"states_b\":{d}", .{
-            equivalent,
-            d1.num_states,
-            d2.num_states,
-        });
-        if (!equivalent) {
-            if (witness_opt) |w| {
-                try stdout.writeAll(",\"counterexample\":");
-                try writeJsonString(stdout, w);
-                try stdout.print(",\"accepted_by_a\":{},\"accepted_by_b\":{}", .{
-                    d1.matches(w),
-                    d2.matches(w),
-                });
-            }
-        }
-        try stdout.writeAll("}\n");
-    } else if (equivalent) {
-        try stdout.print("EQUIVALENT: L('{s}') == L('{s}') (minimal states: {d}, {d})\n", .{
-            p1,
-            p2,
-            d1.num_states,
-            d2.num_states,
-        });
-    } else {
-        try stdout.print("NOT EQUIVALENT: L('{s}') != L('{s}')\n", .{ p1, p2 });
-        if (witness_opt) |w| {
-            try stdout.writeAll("Shortest counterexample: \"");
-            for (w) |b| try writeDisplayByte(stdout, b);
-            try stdout.print("\" (len={d}; pattern1={}, pattern2={})\n", .{
-                w.len,
-                d1.matches(w),
-                d2.matches(w),
-            });
-        }
-    }
-    return true;
+/// Without --search, patterns are compared as full matches, where `^` and `$`
+/// change nothing. Someone comparing patterns that are used for searching
+/// would read the answer wrongly, so say it whenever it matters.
+fn warnAboutAnchors(stderr: *std.Io.Writer, options: CompileOptions, a: *const Dfa, b: *const Dfa) !void {
+    if (options.search or (a.anchored_start == b.anchored_start and a.anchored_end == b.anchored_end)) return;
+    try stderr.writeAll("Note: only full matches are compared, so '^' and '$' make no difference; use --search to compare what each pattern finds inside a text\n");
 }
 
-fn cmdSubset(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
-    var json_mode = false;
-    var opts = CompileOptions{};
-    var pos_args: [2][]const u8 = undefined;
-    var pos_count: usize = 0;
+fn cmdCompare(comptime kind: Comparison, args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    const a = try parseArguments(args, stderr, @tagName(kind) ++ " [--json] [--search] [-i] [-s] <pattern1> <pattern2>", &.{ .json, .search, .ignore_case, .dotall }, 2);
+    const p1 = a.positional[0];
+    const p2 = a.positional[1];
+    const d1 = try compilePattern(stderr, "pattern 1", p1, a.options);
+    const d2 = try compilePattern(stderr, "pattern 2", p2, a.options);
+    try warnAboutAnchors(stderr, a.options, &d1, &d2);
 
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--ignore-case")) {
-            opts.case_insensitive = true;
-        } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--dotall")) {
-            opts.dot_matches_newline = true;
-        } else if (pos_count < 2) {
-            pos_args[pos_count] = arg;
-            pos_count += 1;
-        }
-    }
-
-    if (pos_count < 2) {
-        try stderr.writeAll("Error: usage: alexandrite subset [--json] [-i] [-s] <pattern1> <pattern2>\n");
-        return false;
-    }
-
-    const p1 = pos_args[0];
-    const p2 = pos_args[1];
-    const d1 = Dfa.compileWithOptions(p1, opts) catch |err| {
-        try stderr.print("Compile error for pattern 1 '{s}': {s}\n", .{ p1, @errorName(err) });
-        return false;
+    // A shortest witness visits every pair of states at most once.
+    var witness_buf: [dfa.MAX_STATES * dfa.MAX_STATES]u8 = undefined;
+    const witness = try switch (kind) {
+        .equiv => d1.findCounterexample(&d2, &witness_buf),
+        .subset => d1.findSubsetCounterexample(&d2, &witness_buf),
+        .disjoint => d1.findCommonWitness(&d2, &witness_buf),
     };
-    const d2 = Dfa.compileWithOptions(p2, opts) catch |err| {
-        try stderr.print("Compile error for pattern 2 '{s}': {s}\n", .{ p2, @errorName(err) });
-        return false;
-    };
+    const holds = witness == null;
 
-    var witness_buf: [512]u8 = undefined;
-    const witness_opt = d1.findSubsetCounterexample(&d2, &witness_buf) catch null;
-    const subset = d1.isSubsetOf(&d2);
-
-    if (json_mode) {
-        try stdout.print("{{\"subset\":{},\"states_a\":{d},\"states_b\":{d}", .{ subset, d1.num_states, d2.num_states });
-        if (!subset) {
-            if (witness_opt) |w| {
-                try stdout.writeAll(",\"counterexample\":");
-                try writeJsonString(stdout, w);
-            }
+    if (a.json) {
+        const key = switch (kind) {
+            .equiv => "equivalent",
+            .subset => "subset",
+            .disjoint => "disjoint",
+        };
+        try stdout.print("{{\"{s}\":{},\"states_a\":{d},\"states_b\":{d}", .{ key, holds, d1.num_states, d2.num_states });
+        if (witness) |w| {
+            try writeJsonWitness(stdout, if (kind == .disjoint) "witness" else "counterexample", w);
+            if (kind == .equiv) try stdout.print(",\"accepted_by_a\":{},\"accepted_by_b\":{}", .{ d1.matches(w), d2.matches(w) });
         }
         try stdout.writeAll("}\n");
-    } else if (subset) {
-        try stdout.print("SUBSET: L('{s}') <= L('{s}')\n", .{ p1, p2 });
-    } else {
-        try stdout.print("NOT SUBSET: L('{s}') is not contained in L('{s}')\n", .{ p1, p2 });
-        if (witness_opt) |w| {
-            try stdout.writeAll("Shortest counterexample: \"");
-            for (w) |b| try writeDisplayByte(stdout, b);
-            try stdout.print("\" (len={d})\n", .{w.len});
-        }
+        return holds;
     }
-    return true;
+    if (holds) {
+        switch (kind) {
+            .equiv => try stdout.print("EQUIVALENT: L('{s}') == L('{s}') (minimal states: {d}, {d})\n", .{ p1, p2, d1.num_states, d2.num_states }),
+            .subset => try stdout.print("SUBSET: L('{s}') <= L('{s}')\n", .{ p1, p2 }),
+            .disjoint => try stdout.print("DISJOINT: L('{s}') & L('{s}') == empty\n", .{ p1, p2 }),
+        }
+        return true;
+    }
+    const w = witness.?;
+    switch (kind) {
+        .equiv => try stdout.print("NOT EQUIVALENT: L('{s}') != L('{s}')\nShortest counterexample: \"", .{ p1, p2 }),
+        .subset => try stdout.print("NOT SUBSET: L('{s}') is not contained in L('{s}')\nShortest counterexample: \"", .{ p1, p2 }),
+        .disjoint => try stdout.print("OVERLAPPING: L('{s}') & L('{s}') != empty\nShortest shared string: \"", .{ p1, p2 }),
+    }
+    for (w) |b| try writeDisplayByte(stdout, b);
+    try stdout.print("\" (len={d}", .{w.len});
+    if (kind == .equiv) try stdout.print("; pattern1={}, pattern2={}", .{ d1.matches(w), d2.matches(w) });
+    try stdout.writeAll(")\n");
+    return false;
 }
 
-fn cmdDisjoint(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
-    var json_mode = false;
-    var opts = CompileOptions{};
-    var pos_args: [2][]const u8 = undefined;
-    var pos_count: usize = 0;
-
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else if (std.mem.eql(u8, arg, "-i") or std.mem.eql(u8, arg, "--ignore-case")) {
-            opts.case_insensitive = true;
-        } else if (std.mem.eql(u8, arg, "-s") or std.mem.eql(u8, arg, "--dotall")) {
-            opts.dot_matches_newline = true;
-        } else if (pos_count < 2) {
-            pos_args[pos_count] = arg;
-            pos_count += 1;
-        }
-    }
-
-    if (pos_count < 2) {
-        try stderr.writeAll("Error: usage: alexandrite disjoint [--json] [-i] [-s] <pattern1> <pattern2>\n");
-        return false;
-    }
-
-    const p1 = pos_args[0];
-    const p2 = pos_args[1];
-    const d1 = Dfa.compileWithOptions(p1, opts) catch |err| {
-        try stderr.print("Compile error for pattern 1 '{s}': {s}\n", .{ p1, @errorName(err) });
-        return false;
-    };
-    const d2 = Dfa.compileWithOptions(p2, opts) catch |err| {
-        try stderr.print("Compile error for pattern 2 '{s}': {s}\n", .{ p2, @errorName(err) });
-        return false;
-    };
-
-    var witness_buf: [512]u8 = undefined;
-    const witness_opt = d1.findCommonWitness(&d2, &witness_buf) catch null;
-    const disjoint = d1.isDisjointFrom(&d2);
-
-    if (json_mode) {
-        try stdout.print("{{\"disjoint\":{},\"states_a\":{d},\"states_b\":{d}", .{ disjoint, d1.num_states, d2.num_states });
-        if (!disjoint) {
-            if (witness_opt) |w| {
-                try stdout.writeAll(",\"witness\":");
-                try writeJsonString(stdout, w);
-            }
-        }
-        try stdout.writeAll("}\n");
-    } else if (disjoint) {
-        try stdout.print("DISJOINT: L('{s}') & L('{s}') == empty\n", .{ p1, p2 });
-    } else {
-        try stdout.print("OVERLAPPING: L('{s}') & L('{s}') != empty\n", .{ p1, p2 });
-        if (witness_opt) |w| {
-            try stdout.writeAll("Shortest shared string: \"");
-            for (w) |b| try writeDisplayByte(stdout, b);
-            try stdout.print("\" (len={d})\n", .{w.len});
-        }
-    }
-    return true;
-}
-
-fn cmdLex(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
-    var json_mode = false;
-    var input_opt: ?[]const u8 = null;
-
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else if (input_opt == null) {
-            input_opt = arg;
-        }
-    }
-
-    const input = input_opt orelse {
-        try stderr.writeAll("Error: usage: alexandrite lex [--json] <source>\n");
-        return false;
-    };
+fn cmdLex(gpa: std.mem.Allocator, io: std.Io, args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    const a = try parseArguments(args, stderr, "lex [--json] (<source> | --file <path>)", &.{ .json, .file }, 1);
+    const json_mode = a.json;
+    const input = try readText(gpa, io, &a, 0, stderr);
 
     const cl = &lexer.default_code_lexer;
     var it = cl.iterator(input);
@@ -620,13 +469,8 @@ fn runLexerBench(
     };
 }
 
-fn cmdBench(args: anytype, io: std.Io, stdout: *std.Io.Writer) !void {
-    var json_mode = false;
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        }
-    }
+fn cmdBench(args: anytype, io: std.Io, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    const json_mode = (try parseArguments(args, stderr, "bench [--json]", &.{.json}, 0)).json;
 
     const ssn_dfa = comptime Dfa.compile("\\d{3}-\\d{2}-\\d{4}");
     const http_dfa = comptime Dfa.compile("(?:GET|POST|PUT|DELETE|PATCH) /api/v\\d+/[a-z0-9_-]+");
@@ -669,6 +513,7 @@ fn cmdBench(args: anytype, io: std.Io, stdout: *std.Io.Writer) !void {
             });
         }
     }
+    return true;
 }
 
 fn writeDisplayByte(writer: *std.Io.Writer, b: u8) !void {
@@ -686,27 +531,84 @@ fn writeDisplayByte(writer: *std.Io.Writer, b: u8) !void {
     }
 }
 
+/// Valid UTF-8 is written as it is. A byte that is not part of any becomes
+/// \u00XX with its value.
 fn writeJsonString(writer: *std.Io.Writer, bytes: []const u8) !void {
     try writer.writeByte('"');
-    const hex = "0123456789abcdef";
-    for (bytes) |b| {
+    var i: usize = 0;
+    while (i < bytes.len) {
+        const b = bytes[i];
+        if (b >= 0x80) {
+            const len = std.unicode.utf8ByteSequenceLength(b) catch 1;
+            if (len > 1 and i + len <= bytes.len and std.unicode.utf8ValidateSlice(bytes[i..][0..len])) {
+                try writer.writeAll(bytes[i..][0..len]);
+                i += len;
+                continue;
+            }
+        }
         switch (b) {
             '"' => try writer.writeAll("\\\""),
             '\\' => try writer.writeAll("\\\\"),
             '\n' => try writer.writeAll("\\n"),
             '\r' => try writer.writeAll("\\r"),
             '\t' => try writer.writeAll("\\t"),
-            0x08 => try writer.writeAll("\\b"),
-            0x0c => try writer.writeAll("\\f"),
             0x20...0x21, 0x23...0x5b, 0x5d...0x7e => try writer.writeByte(b),
-            else => {
-                try writer.writeAll("\\u00");
-                try writer.writeByte(hex[b >> 4]);
-                try writer.writeByte(hex[b & 0x0f]);
-            },
+            else => try writer.print("\\u{x:0>4}", .{b}),
         }
+        i += 1;
     }
     try writer.writeByte('"');
+}
+
+/// `,"name":"..."`, and for bytes that JSON cannot carry also `,"name_hex":"..."`.
+fn writeJsonWitness(writer: *std.Io.Writer, name: []const u8, w: []const u8) !void {
+    try writer.print(",\"{s}\":", .{name});
+    try writeJsonString(writer, w);
+    if (!std.unicode.utf8ValidateSlice(w)) try writer.print(",\"{s}_hex\":\"{x}\"", .{ name, w });
+}
+
+test "JSON strings keep UTF-8 and mark other bytes" {
+    var buf: [128]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeJsonString(&w, "\u{e9}\u{1f600}\xff\xc3\"\\\x01\n");
+    try std.testing.expectEqualStrings("\"\u{e9}\u{1f600}\\u00ff\\u00c3\\\"\\\\\\u0001\\n\"", w.buffered());
+    w = std.Io.Writer.fixed(&buf);
+    try writeJsonWitness(&w, "w", "a\xff");
+    try std.testing.expectEqualStrings(",\"w\":\"a\\u00ff\",\"w_hex\":\"61ff\"", w.buffered());
+}
+
+const TestArgs = struct {
+    items: []const []const u8,
+    fn next(self: *TestArgs) ?[]const u8 {
+        if (self.items.len == 0) return null;
+        defer self.items = self.items[1..];
+        return self.items[0];
+    }
+};
+
+fn testCompare(comptime kind: Comparison, items: []const []const u8, out: *std.Io.Writer, err: *std.Io.Writer) !bool {
+    var args = TestArgs{ .items = items };
+    return cmdCompare(kind, &args, out, err);
+}
+
+test "comparisons answer with their verdict, a witness and an anchor note" {
+    var out_buf: [32768]u8 = undefined;
+    var err_buf: [1024]u8 = undefined;
+    var out = std.Io.Writer.fixed(&out_buf);
+    var err = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expect(try testCompare(.equiv, &.{ "^admin", "admin" }, &out, &err));
+    try std.testing.expect(std.mem.indexOf(u8, err.buffered(), "--search") != null);
+    err = std.Io.Writer.fixed(&err_buf);
+    try std.testing.expect(!try testCompare(.equiv, &.{ "--search", "^admin", "admin" }, &out, &err));
+    try std.testing.expectEqual(@as(usize, 0), err.buffered().len);
+    // The shortest shared string has 61 * 59 bytes.
+    out = std.Io.Writer.fixed(&out_buf);
+    try std.testing.expect(!try testCompare(.disjoint, &.{ "(a{61})+", "(a{59})+" }, &out, &err));
+    try std.testing.expect(std.mem.endsWith(u8, out.buffered(), "\" (len=3599)\n"));
+    // Too many or too few arguments, and patterns that look like options.
+    try std.testing.expectError(error.Reported, testCompare(.subset, &.{ "a", "b", "c" }, &out, &err));
+    try std.testing.expectError(error.Reported, testCompare(.subset, &.{"a"}, &out, &err));
+    try std.testing.expect(try testCompare(.subset, &.{ "--", "-i", "-[is]" }, &out, &err));
 }
 
 fn printUsage(writer: *std.Io.Writer) !void {
@@ -714,17 +616,25 @@ fn printUsage(writer: *std.Io.Writer) !void {
         \\Alexandrite: Compile-Time & Runtime DFA Regular Expression and Lexer Engine
         \\
         \\Usage:
-        \\  alexandrite match [--json] [-i] [-s] <pattern> <text>
-        \\  alexandrite find [--all] [--json] [-i] [-s] <pattern> <text>
-        \\  alexandrite dump [--dot|--json] [--no-minimize] [-i] [-s] <pattern>
-        \\  alexandrite equiv [--json] [-i] [-s] <pattern1> <pattern2>
-        \\  alexandrite subset [--json] [-i] [-s] <pattern1> <pattern2>
-        \\  alexandrite disjoint [--json] [-i] [-s] <pattern1> <pattern2>
-        \\  alexandrite diff [--json] <policy-pattern> <binder-pattern>
-        \\  alexandrite lex [--json] <source>
+        \\  alexandrite match [--json] [-i] [-s] <pattern> (<text> | --file <path>)
+        \\  alexandrite find [--all] [--json] [-i] [-s] <pattern> (<text> | --file <path>)
+        \\  alexandrite dump [--dot|--json] [--no-minimize] [--search] [-i] [-s] <pattern>
+        \\  alexandrite equiv [--json] [--search] [-i] [-s] <pattern1> <pattern2>
+        \\  alexandrite subset [--json] [--search] [-i] [-s] <pattern1> <pattern2>
+        \\  alexandrite disjoint [--json] [--search] [-i] [-s] <pattern1> <pattern2>
+        \\  alexandrite diff [--json] [--search] [-i] [-s] <policy-pattern> <binder-pattern>
+        \\  alexandrite lex [--json] (<source> | --file <path>)
         \\  alexandrite bench [--json]
         \\  alexandrite --version
         \\  alexandrite --help
+        \\
+        \\Options:
+        \\  --file <path>   Read the text from a file ('-' for standard input)
+        \\  --search        Compare what the patterns find inside a text, not full matches
+        \\  -i, -s          Ignore ASCII case; let '.' match a newline
+        \\  --              End of options (for patterns such as -i)
+        \\
+        \\Exit codes: 0 yes, 1 no (no match, not equivalent, ...), 2 error.
         \\
     );
 }
@@ -760,57 +670,26 @@ test "v0.3.0 language inclusion, disjointness, and shortest witness" {
     try std.testing.expectEqualStrings("ab", shortest);
 }
 
-fn cmdDiff(args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
-    var json_mode = false;
-    var pos_args: [2][]const u8 = undefined;
-    var pos_count: usize = 0;
+fn cmdDiff(gpa: std.mem.Allocator, args: anytype, stdout: *std.Io.Writer, stderr: *std.Io.Writer) !bool {
+    const a = try parseArguments(args, stderr, "diff [--json] [--search] [-i] [-s] <policy-pattern> <binder-pattern>", &.{ .json, .search, .ignore_case, .dotall }, 2);
+    const policy = try compilePattern(stderr, "policy pattern", a.positional[0], a.options);
+    const binder = try compilePattern(stderr, "binder pattern", a.positional[1], a.options);
+    try warnAboutAnchors(stderr, a.options, &policy, &binder);
 
-    while (args.next()) |arg| {
-        if (std.mem.eql(u8, arg, "--json")) {
-            json_mode = true;
-        } else if (pos_count < 2) {
-            pos_args[pos_count] = arg;
-            pos_count += 1;
-        } else {
-            try stderr.print("Error: unexpected argument '{s}'\n", .{arg});
-            return false;
-        }
-    }
-
-    if (pos_count < 2) {
-        try stderr.writeAll("Error: usage: alexandrite diff [--json] <policy-pattern> <binder-pattern>\n");
-        return false;
-    }
-
-    const policy = Dfa.compileWithOptions(pos_args[0], .{}) catch |err| {
-        try stderr.print("Error compiling policy pattern: {s}\n", .{@errorName(err)});
-        return false;
+    var res = parser_diff.findDivergence(gpa, &policy, &binder, 65536) catch |err| {
+        try stderr.print("Error comparing patterns: {t}\n", .{err});
+        return error.Reported;
     };
-    const binder = Dfa.compileWithOptions(pos_args[1], .{}) catch |err| {
-        try stderr.print("Error compiling binder pattern: {s}\n", .{@errorName(err)});
-        return false;
-    };
+    defer res.deinit(gpa);
 
-    var res = parser_diff.findDivergence(std.heap.page_allocator, &policy, &binder, 65536) catch |err| {
-        try stderr.print("Error comparing patterns: {s}\n", .{@errorName(err)});
-        return false;
-    };
-    defer res.deinit(std.heap.page_allocator);
-
-    if (json_mode) {
-        try stdout.print("{{\"equivalent\":{},\"policy_accepted\":{},\"binder_accepted\":{},\"witness\":\"", .{
+    if (a.json) {
+        try stdout.print("{{\"equivalent\":{},\"policy_accepted\":{},\"binder_accepted\":{}", .{
             res.equivalent,
             res.policy_accepted,
             res.binder_accepted,
         });
-        for (res.witness) |b| {
-            if (b >= 0x20 and b < 0x7f and b != '"' and b != '\\') {
-                try stdout.writeByte(b);
-            } else {
-                try stdout.print("\\u00{x:0>2}", .{b});
-            }
-        }
-        try stdout.writeAll("\"}\n");
+        try writeJsonWitness(stdout, "witness", res.witness);
+        try stdout.writeAll("}\n");
     } else if (res.equivalent) {
         try stdout.writeAll("EQUIVALENT\n");
     } else {

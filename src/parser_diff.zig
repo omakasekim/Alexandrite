@@ -87,10 +87,9 @@ pub fn findDivergence(
             };
         }
 
-        for (0..256) |b_usize| {
-            const b: u8 = @intCast(b_usize);
-            const next_a = policy.table[cur.a][b_usize];
-            const next_b = binder.table[cur.b][b_usize];
+        for (dfa_mod.preferred_byte_order) |b| {
+            const next_a = policy.table[cur.a][b];
+            const next_b = binder.table[cur.b][b];
             const key = packPair(next_a, next_b);
             if (!visited.contains(key)) {
                 try visited.put(key, {});
@@ -188,4 +187,18 @@ test "findDivergence reports an unfinished search instead of equivalence" {
     defer res.deinit(std.testing.allocator);
     try std.testing.expect(!res.equivalent);
     try std.testing.expectEqual(@as(usize, 5), res.witness.len);
+}
+
+test "findDivergence prefers a printable witness and frees everything when memory runs out" {
+    const policy = try Dfa.compileWithOptions("^admin", .{ .search = true });
+    const binder = try Dfa.compileWithOptions("admin", .{ .search = true });
+    var res = try findDivergence(std.testing.allocator, &policy, &binder, 65536);
+    defer res.deinit(std.testing.allocator);
+    try std.testing.expectEqualStrings("aadmin", res.witness);
+    try std.testing.checkAllAllocationFailures(std.testing.allocator, struct {
+        fn run(gpa: std.mem.Allocator, a: *const Dfa, b: *const Dfa) !void {
+            var r = try findDivergence(gpa, a, b, 65536);
+            r.deinit(gpa);
+        }
+    }.run, .{ &policy, &binder });
 }

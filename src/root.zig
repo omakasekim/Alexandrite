@@ -9,6 +9,7 @@ pub const Span = dfa.Span;
 pub const MatchIterator = dfa.MatchIterator;
 pub const CompileError = compiler.CompileError;
 pub const CompileOptions = compiler.CompileOptions;
+pub const Diagnostic = compiler.Diagnostic;
 
 pub const Lexer = lexer.Lexer;
 pub const CompiledLexer = lexer.CompiledLexer;

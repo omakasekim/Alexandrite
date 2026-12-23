@@ -36,7 +36,8 @@ pub const MatchIterator = struct {
     }
 };
 
-const preferred_byte_order: [256]u8 = blk: {
+/// Bytes in the order witnesses prefer them: letters and digits first, then other printable ones.
+pub const preferred_byte_order: [256]u8 = blk: {
     var order: [256]u8 = undefined;
     var used: [256]bool = @splat(false);
     var idx: usize = 0;
@@ -489,10 +490,31 @@ pub const Dfa = struct {
     }
 
     pub fn compileWithOptions(pattern: []const u8, options: CompileOptions) CompileError!Dfa {
+        return compileDiagnosed(pattern, options, null);
+    }
+
+    /// `compileWithOptions` that also reports where a pattern was rejected.
+    pub fn compileDiagnosed(pattern: []const u8, options: CompileOptions, diagnostic: ?*compiler.Diagnostic) CompileError!Dfa {
+        if (diagnostic) |d| d.* = .{};
         var nfa = compiler.Nfa.init();
-        const parsed = try compiler.parsePatternIntoNfa(&nfa, pattern, options, true);
+        var parsed = try compiler.parsePatternDiagnosed(&nfa, pattern, options, true, diagnostic);
         const acc_state = try nfa.addAccept(1);
-        nfa.states[parsed.frag.end].out1 = acc_state;
+        if (options.search) {
+            // Any bytes may surround the match, except on an anchored side.
+            const any = compiler.ByteSet.any(true);
+            if (!parsed.anchored_start) {
+                const before = try nfa.addEpsilon(parsed.frag.start, compiler.NFA_NONE);
+                nfa.states[before].out2 = try nfa.addBytes(any, before);
+                parsed.frag.start = before;
+            }
+            if (!parsed.anchored_end) {
+                const after = try nfa.addEpsilon(acc_state, compiler.NFA_NONE);
+                nfa.states[after].out2 = try nfa.addBytes(any, after);
+                nfa.states[parsed.frag.end].out1 = after;
+            } else nfa.states[parsed.frag.end].out1 = acc_state;
+            parsed.anchored_start = true;
+            parsed.anchored_end = true;
+        } else nfa.states[parsed.frag.end].out1 = acc_state;
 
         const compiled = try compiler.determinizeAndMinimize(
             &nfa,
@@ -1510,4 +1532,61 @@ test "findAt stays linear on input where every offset starts a long dead-end run
     const words = comptime Dfa.compile("[a-z]+@");
     @memset(&big, 'q');
     try std.testing.expectEqual(@as(usize, 0), words.scanCount(&big));
+}
+
+test "syntax with another meaning elsewhere is rejected, with its offset" {
+    const cases = [_]struct { []const u8, usize }{
+        .{ "\\bSSN\\b", 2 }, .{ "x\\A", 3 },      .{ "(a)\\1", 5 },
+        .{ "\\p{L}", 2 },    .{ "\\u00e9", 2 },   .{ "[[:alpha:]]+", 1 },
+        .{ "[\\b]", 3 },     .{ "[a\u{e9}]", 2 }, .{ "\\012", 2 },
+    };
+    for (cases) |c| {
+        var diagnostic: compiler.Diagnostic = .{};
+        try std.testing.expectError(error.UnsupportedSyntax, Dfa.compileDiagnosed(c[0], .{}, &diagnostic));
+        try std.testing.expectEqual(@as(?usize, c[1]), diagnostic.offset);
+    }
+    var diagnostic: compiler.Diagnostic = .{};
+    try std.testing.expectError(error.UnclosedGroup, Dfa.compileDiagnosed("ab(cd", .{}, &diagnostic));
+    try std.testing.expectEqual(@as(?usize, 5), diagnostic.offset);
+    try std.testing.expectError(error.DfaStateLimitExceeded, Dfa.compileDiagnosed("[01]*1[01]{7}", .{}, &diagnostic));
+    try std.testing.expectEqual(@as(?usize, null), diagnostic.offset);
+    // Escaped punctuation, and brackets that only look like POSIX classes, stay literal.
+    const literal = try Dfa.compileChecked("\\.\\/\\-\\_[[:]\\x00\\0");
+    try std.testing.expect(literal.matches("./-_:\x00\x00"));
+}
+
+test "a quantifier repeats a whole UTF-8 character" {
+    const d = try Dfa.compileChecked("\u{e9}+\u{1f600}?");
+    try std.testing.expect(d.matches("\u{e9}\u{e9}\u{e9}"));
+    try std.testing.expect(d.matches("\u{e9}\u{1f600}"));
+    try std.testing.expect(!d.matches("\xc3\xa9\xa9"));
+    // Bytes that are not UTF-8 are still single atoms.
+    const raw = try Dfa.compileChecked("\xff+");
+    try std.testing.expect(raw.matches("\xff\xff"));
+}
+
+test "Property Test: a search DFA accepts exactly the inputs with a match" {
+    const patterns = [_][]const u8{ "a*b", "^a", "b$", "^ab?$", "^$", "a|bc", "(ab|c){2}", "", "a.c", "^(a|b)*c" };
+    var prng = std.Random.DefaultPrng.init(0x5EA2);
+    const r = prng.random();
+    for (patterns) |pat| {
+        const plain = try Dfa.compileChecked(pat);
+        const search = try Dfa.compileWithOptions(pat, .{ .search = true });
+        for (0..2000) |_| {
+            var buf: [9]u8 = undefined;
+            const text = buf[0..r.uintLessThan(usize, buf.len + 1)];
+            for (text) |*c| c.* = "abc\n"[r.uintLessThan(usize, 4)];
+            try std.testing.expectEqual(plain.find(text) != null, search.matches(text));
+        }
+    }
+    // As full matches these are one language; as search patterns they are not.
+    const a = try Dfa.compileChecked("^admin");
+    const b = try Dfa.compileChecked("admin");
+    try std.testing.expect(a.isEquivalentTo(&b));
+    const sa = try Dfa.compileWithOptions("^admin", .{ .search = true });
+    const sb = try Dfa.compileWithOptions("admin", .{ .search = true });
+    var buf: [64]u8 = undefined;
+    const w = (try sa.findCounterexample(&sb, &buf)).?;
+    try std.testing.expectEqual(@as(usize, 6), w.len);
+    try std.testing.expect(a.find(w) == null and b.find(w) != null);
 }

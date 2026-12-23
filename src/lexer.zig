@@ -194,20 +194,101 @@ pub const CompiledLexer = struct {
         cursor: usize = 0,
         line: usize = 1,
         col: usize = 1,
+        /// States that, run from `cursor`, never accept again. A scan that read
+        /// far past its token leaves one behind, and a later scan that reaches
+        /// the same state at the same byte stops there. Without this, input
+        /// such as a run of unclosed `\"` is read to its end once per token.
+        dead: DeadStates = undefined,
+        dead_len: usize = 0,
 
-        pub fn next(self: *TokenIterator) ?Token {
+        const DeadStates = [dfa_mod.MAX_STATES]u16;
+
+        /// Reading less than this past a token is cheaper than remembering it.
+        const min_overrun = 64;
+
+        /// Moves every state in `states` over `b`, dropping duplicates and the dead state.
+        fn step(lexer: *const CompiledLexer, states: []u16, b: u8) usize {
+            var n: usize = 0;
+            for (states) |s| {
+                const next_state = lexer.table[s][b];
+                if (next_state == dfa_mod.DEAD_STATE or std.mem.indexOfScalar(u16, states[0..n], next_state) != null) continue;
+                states[n] = next_state;
+                n += 1;
+            }
+            return n;
+        }
+
+        const Scan = struct { best_len: usize = 0, action: ?AcceptAction = null, read: usize = 0 };
+
+        /// Longest token at `cursor`, reading until the automaton dies.
+        inline fn scan(self: *const TokenIterator) Scan {
+            const lexer = self.lexer;
+            const rest = self.input[self.cursor..];
+            var state: u16 = dfa_mod.START_STATE;
+            var best_len: usize = 0;
+            var action: ?AcceptAction = null;
+            var offset: usize = 0;
+            while (offset < rest.len) {
+                state = lexer.table[state][rest[offset]];
+                if (state == dfa_mod.DEAD_STATE) break;
+                offset += 1;
+                if (lexer.actions[state]) |act| {
+                    best_len = offset;
+                    action = act;
+                }
+            }
+            return .{ .best_len = best_len, .action = action, .read = offset };
+        }
+
+        /// `scan` that also stops on reaching a state of `dead`.
+        noinline fn scanBesideDead(lexer: *const CompiledLexer, rest: []const u8, states: *DeadStates, dead_len: usize) Scan {
+            var out = Scan{};
+            var len = dead_len;
+            var state: u16 = dfa_mod.START_STATE;
+            for (rest, 0..) |b, offset| {
+                state = lexer.table[state][b];
+                if (state == dfa_mod.DEAD_STATE) break;
+                out.read = offset + 1;
+                if (lexer.actions[state]) |act| {
+                    out.best_len = offset + 1;
+                    out.action = act;
+                }
+                len = step(lexer, states[0..len], b);
+                if (std.mem.indexOfScalar(u16, states[0..len], state) != null) break;
+            }
+            return out;
+        }
+
+        /// Advances `states` over the bytes of a token and adds the
+        /// finished scan if it read far past them.
+        noinline fn updateDead(lexer: *const CompiledLexer, token: []const u8, read: usize, states: *DeadStates, dead_len: usize) usize {
+            var len = dead_len;
+            var state: u16 = dfa_mod.START_STATE;
+            for (token) |b| {
+                state = lexer.table[state][b];
+                len = step(lexer, states[0..len], b);
+            }
+            if (read < token.len + min_overrun or state == dfa_mod.DEAD_STATE) return len;
+            if (std.mem.indexOfScalar(u16, states[0..len], state) != null) return len;
+            states[len] = state;
+            return len + 1;
+        }
+
+        pub inline fn next(self: *TokenIterator) ?Token {
             while (self.cursor < self.input.len) {
-                var state: u16 = dfa_mod.START_STATE;
-                var best_len: usize = 0;
-                var best_action: ?AcceptAction = null;
-
-                for (self.input[self.cursor..], 0..) |b, offset| {
-                    state = self.lexer.table[state][b];
-                    if (state == dfa_mod.DEAD_STATE) break;
-                    if (self.lexer.actions[state]) |act| {
-                        best_len = offset + 1;
-                        best_action = act;
-                    }
+                // The slow paths get a copy of `dead`, never a pointer into the
+                // iterator, so that its other fields can stay in registers.
+                const found = if (self.dead_len == 0) self.scan() else beside: {
+                    var states = self.dead;
+                    break :beside scanBesideDead(self.lexer, self.input[self.cursor..], &states, self.dead_len);
+                };
+                const best_len = found.best_len;
+                const best_action = found.action;
+                const consumed = @max(best_len, 1);
+                if (self.dead_len > 0 or found.read >= consumed + min_overrun) {
+                    var states = self.dead;
+                    self.dead_len = updateDead(self.lexer, self.input[self.cursor..][0..consumed], found.read, &states, self.dead_len);
+                    self.dead = states;
                 }
 
                 if (best_len > 0) {
@@ -493,4 +574,64 @@ test "CompiledLexer Rejects Invalid and Empty-Matching Rules" {
             .{ .token_type = .identifier, .pattern = "^foo" },
         }),
     );
+}
+
+/// Maximal munch by definition: rescans from every token start.
+fn referenceTokens(cl: *const CompiledLexer, input: []const u8, out: []Token) usize {
+    var cursor: usize = 0;
+    var n: usize = 0;
+    while (cursor < input.len) {
+        var state: u16 = dfa_mod.START_STATE;
+        var len: usize = 0;
+        var action: ?AcceptAction = null;
+        for (input[cursor..], 1..) |b, l| {
+            state = cl.table[state][b];
+            if (state == dfa_mod.DEAD_STATE) break;
+            if (cl.actions[state]) |a| {
+                len = l;
+                action = a;
+            }
+        }
+        const start = cursor;
+        cursor += @max(len, 1);
+        if (action) |a| if (a.skip) continue;
+        out[n] = .{ .token_type = if (action) |a| a.token_type else .unknown, .start = start, .end = cursor, .line = 0, .column = 0 };
+        n += 1;
+    }
+    return n;
+}
+
+test "Property Test: remembering dead ends does not change the tokens" {
+    const tricky = try CompiledLexer.compileChecked(&.{
+        .{ .token_type = .identifier, .pattern = "a|(a|b)*c" },
+        .{ .token_type = .number, .pattern = "b|b(aa)*d" },
+        .{ .token_type = .string_literal, .pattern = "\"([^\"\\\\]|\\\\.)*\"" },
+        .{ .token_type = .whitespace, .pattern = " +", .skip = true },
+    });
+    var prng = std.Random.DefaultPrng.init(0x1E8);
+    const r = prng.random();
+    var buf: [900]u8 = undefined;
+    var want: [900]Token = undefined;
+    var got: [900]Token = undefined;
+    const lexers = [_]*const CompiledLexer{ &tricky, &default_code_lexer };
+    const alphabets = [_][]const u8{ "aaaaaaaaaaaaaaaaaaab", "\\\"", "ab \"\\", "abcd", "aaaaaaaaaaaaaaaaaaaaaaaaaabbbbbb\"d\\" };
+    for (lexers) |cl| for (alphabets) |alphabet| for (0..150) |_| {
+        const text = buf[0..r.uintLessThan(usize, buf.len + 1)];
+        for (text) |*c| c.* = alphabet[r.uintLessThan(usize, alphabet.len)];
+        const n = referenceTokens(cl, text, &want);
+        try std.testing.expectEqual(n, cl.tokenize(text, &got));
+        for (want[0..n], got[0..n]) |x, y| {
+            try std.testing.expectEqual(x.token_type, y.token_type);
+            try std.testing.expectEqual(x.start, y.start);
+            try std.testing.expectEqual(x.end, y.end);
+        }
+    };
+}
+
+test "a long run of unclosed strings is tokenized in linear time" {
+    // Each quote opens a string that never closes: 5 * 10^11 steps if every one is read to the end.
+    const input = try std.testing.allocator.alloc(u8, 2_000_000);
+    defer std.testing.allocator.free(input);
+    for (input, 0..) |*c, i| c.* = if (i % 2 == 0) '\\' else '"';
+    try std.testing.expectEqual(input.len, default_code_lexer.countTokens(input));
 }
