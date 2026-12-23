@@ -71,7 +71,24 @@ Artifacts are placed in `zig-out/bin/`:
 ./zig-out/bin/alexandrite lex --json 'let x = 42;'
 ```
 
-Supported syntax: literals, `.`, `[...]` and `[^...]` classes with escapes, `|`, `( )` groups, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `^`, `$`, and the inline flags `(?i)` (case-insensitive) and `(?s)` (dot matches newline). Patterns that exceed the state or nesting limits fail with a `CompileError` that carries the byte offset.
+Supported syntax: literals, `.`, `[...]` and `[^...]` classes with escapes, `|`, `( )` groups, `*`, `+`, `?`, `{m}`, `{m,}`, `{m,n}`, `^`, `$`, and the inline flags `(?i)` (case-insensitive) and `(?s)` (dot matches newline). Invalid patterns and patterns that exceed the state or nesting limits fail with a `CompileError`; `Dfa.compileDiagnosed` also gives the byte offset at which parsing stopped, and the CLI prints it.
+
+Patterns and texts are bytes. A UTF-8 character in a pattern is one unit, so `é+` repeats the whole character, but `.` and `[...]` match a single byte, and characters outside ASCII inside `[...]` are rejected. Syntax that has a meaning in other engines and none here (`\b`, `\A`, `\1`, `\p{..}`, `\u....`, octal escapes, `[[:alpha:]]`) is rejected with `UnsupportedSyntax` instead of being read as plain letters. Escape punctuation freely; write other bytes as `\xNN`.
+
+### Exit Codes and Input
+
+`0` means yes, `1` means no (no match, not found, not equivalent, not a subset, not disjoint, divergent), `2` means the question could not be answered (bad arguments, invalid pattern, unreadable file). `match`, `find` and `lex` take the text as an argument or from `--file <path>` (`-` for standard input, up to 1 GiB). `--` ends the options, for patterns such as `-i`.
+
+### Full Matches and Searches
+
+`equiv`, `subset`, `disjoint` and `diff` compare the strings a pattern matches completely, so `^admin` and `admin` count as equal; a note says so when the anchors differ. If the patterns are used for searching, add `--search` to compare the texts in which each pattern finds something:
+
+```bash
+./zig-out/bin/alexandrite diff '^admin' 'admin'            # EQUIVALENT, with a note
+./zig-out/bin/alexandrite diff --search '^admin' 'admin'   # DIVERGENT policy=false binder=true witness=aadmin
+```
+
+In JSON output valid UTF-8 is kept as it is and any other byte appears as `\u00XX`; a witness with such bytes is also given in hexadecimal (`counterexample_hex`, `witness_hex`).
 
 ### Zig Library Integration
 
@@ -109,10 +126,13 @@ Measured on an Apple M-series laptop, ReleaseFast, `find` on 16 KB plus `scanCou
 | `[a-z]+` over 16 KB of words (1,821 matches) | 10.6-13.5 us | 11.1-12.6 us |
 | digits, SSN, route scanners over a 3.4 KB log | 3.8-7.2 us | 3.6-6.0 us |
 
+`CompiledLexer` (and the `lex` command) finds the longest token at each position. When a scan reads far past its token, the state it leaves behind is remembered, and later scans that reach the same state stop there, so input such as a long run of unclosed quotes takes time proportional to its length instead of its square (120 KB: 6.75 s before, 0.015 s now, including process start). The bookkeeping costs about a third of the throughput on short tokens. The older `Lexer`, which holds up to eight separate DFAs, still rescans.
+
 ## Security & Verification
 
-- Fully verified with `repo_guard.py` for supply-chain and memory safety.
-- Complete bounded execution guarantees: zero catastrophic backtracking possible by construction.
+- `repo_guard.py` checks the repository in CI for secrets and unpinned dependencies.
+- No backtracking: search and tokenization cost at most a constant times input length and automaton size, as described above.
+- Matching, first match position and longest match length agree with JavaScript's `RegExp` on 34 million random pattern and text pairs (570,000 patterns) through the WebAssembly build.
 
 ## License
 

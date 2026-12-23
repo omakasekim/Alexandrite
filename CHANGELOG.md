@@ -5,6 +5,26 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Fixed
+- `\b`, `\A`, `\1`, `\p{..}`, `\u....`, octal escapes and `[[:alpha:]]` were silently read as plain characters, so a pattern such as `\bSSN\b` compiled and never matched. They are now rejected with the new `CompileError` `UnsupportedSyntax` (WASM error code 16).
+- A quantifier after a non-ASCII character repeated only its last byte. The whole UTF-8 character is now repeated; such characters inside `[...]`, which matched single bytes of them, are rejected.
+- `equiv`, `subset`, `disjoint` and `diff` ignore `^` and `$` without saying so, and called `^admin` and `admin` equivalent. They now print a note when the anchors differ and have `--search` to compare search behaviour (`CompileOptions.search` in the library).
+- `subset` and `disjoint` left out the promised witness when it was longer than 512 bytes.
+- The README said that compile errors carry a byte offset; now they do (`Dfa.compileDiagnosed`, `Diagnostic`), and the CLI prints it.
+- `CompiledLexer` took quadratic time on input such as a long run of unclosed quotes (120 KB: 6.75 s, now 0.015 s). Short tokens are scanned about a third slower in exchange.
+- JSON output turned every non-ASCII character into its Latin-1 bytes (`é` became `Ã©`).
+- Surplus arguments were ignored.
+
+### Changed
+- Exit codes: 0 yes, 1 no, 2 error. `match`, `find`, `equiv`, `subset` and `disjoint` exited with 0 whatever the answer, and errors with 1.
+- `diff` prefers printable witnesses, as the other commands do.
+
+### Added
+- `--file <path>` (`-` for standard input) for `match`, `find` and `lex`; `--` to end the options; `-i` and `-s` for `diff`.
+- Property tests for search DFAs and for the lexer against rescanning, and an allocation failure test for `diff`.
+
 ## [0.6.0] - 2026-12-22
 
 ### Changed
