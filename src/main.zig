@@ -8,7 +8,7 @@ pub const wasm = @import("wasm.zig");
 const Dfa = dfa.Dfa;
 const Span = dfa.Span;
 const CompileOptions = compiler.CompileOptions;
-const VERSION = "0.6.0";
+const VERSION = "0.7.0";
 
 pub fn main(init: std.process.Init) !void {
     var stdout_buf: [8192]u8 = undefined;
